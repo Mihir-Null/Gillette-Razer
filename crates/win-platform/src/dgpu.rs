@@ -23,6 +23,9 @@ pub fn stop_dgpu_wakers(blocklist: &[String]) -> Vec<StoppedWaker> {
     let mut stopped = Vec::new();
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         for proc_name in blocklist {
             let stem = proc_name.strip_suffix(".exe").unwrap_or(proc_name);
             let exe_path = Command::new("powershell")
@@ -35,6 +38,7 @@ pub fn stop_dgpu_wakers(blocklist: &[String]) -> Vec<StoppedWaker> {
                         stem.replace('\'', "''")
                     ),
                 ])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .ok()
                 .and_then(|o| {
@@ -44,6 +48,7 @@ pub fn stop_dgpu_wakers(blocklist: &[String]) -> Vec<StoppedWaker> {
 
             let out = Command::new("taskkill")
                 .args(["/IM", proc_name, "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output();
             if let Ok(o) = out {
                 if o.status.success() {
@@ -98,6 +103,7 @@ pub fn relaunch_dgpu_wakers(paths: &[String]) -> Vec<String> {
 pub fn set_dgpu_pcie_enabled(enable: bool) -> Result<bool> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let action = if enable { "/enable-device" } else { "/disable-device" };
         // Query exact instance ID first so we never touch another device
         let ps = format!(
@@ -107,6 +113,7 @@ pub fn set_dgpu_pcie_enabled(enable: bool) -> Result<bool> {
         );
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(0x0800_0000)
             .output()?;
 
         if out.status.success() {

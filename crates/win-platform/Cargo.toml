@@ -9,4 +9,5 @@ serde.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+libloading.workspace = true
 windows-sys.workspace = true

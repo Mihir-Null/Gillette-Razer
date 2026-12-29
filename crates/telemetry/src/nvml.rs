@@ -7,6 +7,7 @@ use crate::{GpuTelemetry, ThrottleFlags};
 use libloading::Library;
 use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 type NvmlReturn = c_uint;
@@ -50,9 +51,7 @@ struct NvmlState {
     _lib: Library,
     initialized: bool,
     device: NvmlDevice,
-    init_fn: unsafe extern "C" fn() -> NvmlReturn,
     shutdown_fn: unsafe extern "C" fn() -> NvmlReturn,
-    get_handle_fn: unsafe extern "C" fn(c_uint, *mut NvmlDevice) -> NvmlReturn,
     get_name_fn: unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn,
     get_temp_fn: unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn,
     get_power_fn: unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn,
@@ -70,12 +69,14 @@ unsafe impl Send for NvmlState {}
 
 pub struct NvmlMonitor {
     state: Mutex<Option<NvmlState>>,
+    last_retry: Mutex<Option<Instant>>,
 }
 
 impl NvmlMonitor {
     pub fn new() -> Self {
         let monitor = Self {
             state: Mutex::new(None),
+            last_retry: Mutex::new(None),
         };
         monitor.try_init();
         monitor
@@ -195,9 +196,7 @@ impl NvmlMonitor {
                 _lib: lib,
                 initialized: true,
                 device,
-                init_fn,
                 shutdown_fn,
-                get_handle_fn,
                 get_name_fn,
                 get_temp_fn,
                 get_power_fn,
@@ -213,6 +212,30 @@ impl NvmlMonitor {
     }
 
     pub fn poll(&self, proc_name_lookup: &dyn Fn(u32) -> Option<String>) -> GpuTelemetry {
+        let needs_retry = {
+            let guard = self.state.lock().unwrap();
+            guard.is_none()
+        };
+        if needs_retry {
+            let should_try = {
+                let mut lr = self.last_retry.lock().unwrap();
+                match *lr {
+                    None => {
+                        *lr = Some(Instant::now());
+                        true
+                    }
+                    Some(t) if t.elapsed() >= Duration::from_secs(5) => {
+                        *lr = Some(Instant::now());
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if should_try {
+                let _ = self.try_init();
+            }
+        }
+
         let mut guard = self.state.lock().unwrap();
         let Some(st) = guard.as_mut() else {
             return GpuTelemetry::default();

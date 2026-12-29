@@ -24,6 +24,11 @@ pub fn set_internal_panel_refresh_hz(target_hz: u32) -> Result<bool> {
                 }
                 dev_idx += 1;
 
+                // Skip disconnected/mirror display device entries
+                if (dd.StateFlags & 0x0000_0001) == 0 {
+                    continue;
+                }
+
                 let mut dm: DEVMODEW = std::mem::zeroed();
                 dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
                 if EnumDisplaySettingsW(dd.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
