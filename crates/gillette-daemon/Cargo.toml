@@ -8,8 +8,12 @@ anyhow.workspace = true
 core-engine = { path = "../core-engine" }
 ctrlc.workspace = true
 global-hotkey.workspace = true
+image.workspace = true
 razer-hid = { path = "../razer-hid" }
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tray-icon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

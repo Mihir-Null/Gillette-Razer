@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Gillette-Razer Desktop GUI — modernized dark control panel inspired by
 //! OpenBlade (WinUI 3), G-Helper, and Lenovo Legion Toolkit.
 
@@ -64,6 +65,7 @@ struct GilletteRazerApp {
     show_all_gpu_procs: bool,
     toast: Option<(String, Color32, Instant)>,
     theme_applied: bool,
+    brand_tex: Option<egui::TextureHandle>,
 }
 
 impl GilletteRazerApp {
@@ -92,6 +94,27 @@ impl GilletteRazerApp {
             show_all_gpu_procs: false,
             toast: None,
             theme_applied: false,
+            brand_tex: None,
+        }
+    }
+
+    fn ensure_brand_tex(&mut self, ctx: &egui::Context) {
+        if self.brand_tex.is_some() {
+            return;
+        }
+        let bytes = include_bytes!("../../../assets/icons/gui/logo-128.png");
+        if let Ok(img) = image::load_from_memory(bytes) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                [w as usize, h as usize],
+                rgba.as_raw(),
+            );
+            self.brand_tex = Some(ctx.load_texture(
+                "brand_logo",
+                color_img,
+                egui::TextureOptions::LINEAR,
+            ));
         }
     }
 
@@ -386,6 +409,7 @@ fn led_strip_preview(ui: &mut egui::Ui, effect: PadRgbEffect, rgb: [u8; 3], brig
 impl eframe::App for GilletteRazerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
+        self.ensure_brand_tex(ctx);
 
         if self.last_poll.elapsed() >= Duration::from_millis(1200) {
             self.poll_daemon();
@@ -405,8 +429,15 @@ impl eframe::App for GilletteRazerApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 30.0), Sense::hover());
-                    ui.painter().rect_filled(bar_rect, Rounding::same(2.0), ACCENT);
+                    if let Some(tex) = &self.brand_tex {
+                        ui.add(
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(Vec2::splat(34.0)),
+                        );
+                    } else {
+                        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 30.0), Sense::hover());
+                        ui.painter().rect_filled(bar_rect, Rounding::same(2.0), ACCENT);
+                    }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
@@ -1371,12 +1402,27 @@ impl GilletteRazerApp {
     }
 }
 
+fn load_window_icon() -> Option<std::sync::Arc<egui::IconData>> {
+    let bytes = include_bytes!("../../../assets/icons/gui/logo-256.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some(std::sync::Arc::new(egui::IconData {
+        rgba: img.into_raw(),
+        width: w,
+        height: h,
+    }))
+}
+
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1080.0, 740.0])
+        .with_min_inner_size([860.0, 560.0])
+        .with_title("Gillette-Razer — Blade 18 & Cooling Pad");
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1080.0, 740.0])
-            .with_min_inner_size([860.0, 560.0])
-            .with_title("Gillette-Razer — Blade 18 & Cooling Pad"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

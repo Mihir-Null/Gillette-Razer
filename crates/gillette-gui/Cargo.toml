@@ -9,4 +9,5 @@ core-engine = { path = "../core-engine" }
 eframe.workspace = true
 egui.workspace = true
 egui_plot.workspace = true
+image.workspace = true
 razer-hid = { path = "../razer-hid" }

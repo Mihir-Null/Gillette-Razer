@@ -27,6 +27,8 @@
 
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/Mihir-Null/Gillette-Razer" />
     <Property Id="ARPURLUPDATEINFO" Value="https://github.com/Mihir-Null/Gillette-Razer/releases" />
+    <Icon Id="GilletteRazerIcon" SourceFile="$(var.RepoRoot)\assets\icons\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="GilletteRazerIcon" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="APPLICATIONFOLDER" Name="Gillette-Razer">
@@ -87,13 +89,15 @@
           Name="Gillette-Razer"
           Description="Launch Gillette-Razer control panel"
           Target="[APPLICATIONFOLDER]gillette-gui.exe"
-          WorkingDirectory="APPLICATIONFOLDER" />
+          WorkingDirectory="APPLICATIONFOLDER"
+          Icon="GilletteRazerIcon" />
         <Shortcut
           Id="GilletteDaemonShortcut"
           Name="Gillette-Razer Daemon"
           Description="Start Gillette-Razer background hardware daemon"
           Target="[APPLICATIONFOLDER]gillette-daemon.exe"
-          WorkingDirectory="APPLICATIONFOLDER" />
+          WorkingDirectory="APPLICATIONFOLDER"
+          Icon="GilletteRazerIcon" />
         <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
         <RegistryValue
           Root="HKCU"
