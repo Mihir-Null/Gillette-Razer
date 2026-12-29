@@ -1,0 +1,149 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="*"
+    Name="Gillette-Razer"
+    Manufacturer="Gillette-Razer Contributors"
+    Version="$(var.ProductVersion)"
+    Language="1033"
+    Codepage="1252"
+    UpgradeCode="4462F4E2-5B5C-4296-927D-5739F81BEE17">
+
+    <Package
+      Id="*"
+      Keywords="Installer"
+      Description="Gillette-Razer thermal, fan, power, and RGB controller for Razer Blade 18 + Cooling Pad"
+      Comments="Zero-driver user-mode controller for Windows 11."
+      Manufacturer="Gillette-Razer Contributors"
+      InstallerVersion="500"
+      Languages="1033"
+      Compressed="yes"
+      Platform="x64"
+      InstallScope="perMachine"
+      SummaryCodepage="1252" />
+
+    <MajorUpgrade
+      Schedule="afterInstallInitialize"
+      DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+      AllowSameVersionUpgrades="yes" />
+
+    <Media Id="1" Cabinet="media1.cab" EmbedCab="yes" CompressionLevel="high" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Mihir-Null/Gillette-Razer" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/Mihir-Null/Gillette-Razer/releases" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="APPLICATIONFOLDER" Name="Gillette-Razer">
+          <Directory Id="CONFIGSFOLDER" Name="configs" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="Gillette-Razer" />
+      </Directory>
+    </Directory>
+
+    <DirectoryRef Id="APPLICATIONFOLDER">
+      <Component Id="CoreBinaries" Guid="9ED46A12-767E-4945-AA17-D201A2E60240" Win64="yes">
+        <File Id="GilletteDaemonExe" Source="$(var.BinDir)\gillette-daemon.exe" KeyPath="yes" />
+        <File Id="GilletteGuiExe" Source="$(var.BinDir)\gillette-gui.exe" />
+        <File Id="GilletteCliExe" Source="$(var.BinDir)\gillette-cli.exe" />
+        <File Id="LicenseFile" Source="$(var.RepoRoot)\LICENSE" />
+      </Component>
+
+      <Component Id="PathEntry" Guid="814F576C-6485-41BA-AD7D-6326C8C58A37" Win64="yes">
+        <Environment
+          Id="PATH"
+          Name="PATH"
+          Value="[APPLICATIONFOLDER]"
+          Permanent="no"
+          Part="last"
+          Action="set"
+          System="yes" />
+        <RegistryValue
+          Root="HKLM"
+          Key="Software\Gillette-Razer"
+          Name="PathInstalled"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="AutostartRunKey" Guid="780F8A29-3160-45A5-B1BE-B18CA6575F77" Win64="yes">
+        <RegistryValue
+          Root="HKLM"
+          Key="Software\Microsoft\Windows\CurrentVersion\Run"
+          Name="GilletteRazerDaemon"
+          Type="string"
+          Value="&quot;[APPLICATIONFOLDER]gillette-daemon.exe&quot;"
+          KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="CONFIGSFOLDER">
+      <Component Id="DefaultConfig" Guid="056B31ED-F301-497C-B2E4-D648F794D1AF" Win64="yes">
+        <File Id="Blade18DefaultToml" Source="$(var.RepoRoot)\configs\blade18_default.toml" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcut" Guid="*">
+        <Shortcut
+          Id="GilletteGuiShortcut"
+          Name="Gillette-Razer"
+          Description="Launch Gillette-Razer control panel"
+          Target="[APPLICATIONFOLDER]gillette-gui.exe"
+          WorkingDirectory="APPLICATIONFOLDER" />
+        <Shortcut
+          Id="GilletteDaemonShortcut"
+          Name="Gillette-Razer Daemon"
+          Description="Start Gillette-Razer background hardware daemon"
+          Target="[APPLICATIONFOLDER]gillette-daemon.exe"
+          WorkingDirectory="APPLICATIONFOLDER" />
+        <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Gillette-Razer"
+          Name="ShortcutsInstalled"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature
+      Id="CoreFeature"
+      Title="Gillette-Razer"
+      Description="Installs gillette-daemon.exe, gillette-gui.exe, gillette-cli.exe, default config, and Start Menu shortcuts."
+      Level="1"
+      Absent="disallow"
+      AllowAdvertise="no">
+      <ComponentRef Id="CoreBinaries" />
+      <ComponentRef Id="DefaultConfig" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <Feature
+      Id="PathFeature"
+      Title="Add CLI to System PATH"
+      Description="Allows running gillette-cli from any terminal."
+      Level="1"
+      AllowAdvertise="no">
+      <ComponentRef Id="PathEntry" />
+    </Feature>
+
+    <Feature
+      Id="AutostartFeature"
+      Title="Start Daemon at Logon"
+      Description="Launches gillette-daemon.exe automatically when signing in to Windows."
+      Level="1"
+      AllowAdvertise="no">
+      <ComponentRef Id="AutostartRunKey" />
+    </Feature>
+
+    <Property Id="WIXUI_INSTALLDIR" Value="APPLICATIONFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.RepoRoot)\wix\License.rtf" />
+    <UIRef Id="WixUI_FeatureTree" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+  </Product>
+</Wix>

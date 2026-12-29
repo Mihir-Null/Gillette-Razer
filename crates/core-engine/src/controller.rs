@@ -9,7 +9,7 @@ use razer_hid::cooling_pad::{CoolingPadDevice, PadRgbEffect, PAD_MAX_RPM};
 use telemetry::system::TelemetryCollector;
 use tracing::{error, info, warn};
 use win_platform::conflicts::detect_conflicts;
-use win_platform::dgpu::{set_dgpu_pcie_enabled, stop_dgpu_wakers};
+use win_platform::dgpu::{relaunch_dgpu_wakers, set_dgpu_pcie_enabled, stop_dgpu_wakers};
 use win_platform::display::set_internal_panel_refresh_hz;
 use win_platform::power::apply_windows_power;
 
@@ -24,12 +24,14 @@ pub struct BladeController {
     blade_curve_state: CurveState,
     pad_curve_state: CurveState,
     pub manual_override_locked: bool,
+    pub failsafe_hold: bool,
     pub pad_manual_override: Option<u16>,
     pub blade_manual_override: Option<u16>,
     last_blade_rpm: u16,
     last_pad_rpm: u16,
     last_event: String,
     dgpu_hard_disabled: bool,
+    stopped_waker_paths: Vec<String>,
 }
 
 impl BladeController {
@@ -46,18 +48,21 @@ impl BladeController {
             blade_curve_state: CurveState::default(),
             pad_curve_state: CurveState::default(),
             manual_override_locked: false,
+            failsafe_hold: false,
             pad_manual_override: None,
             blade_manual_override: None,
             last_blade_rpm: 0,
             last_pad_rpm: 0,
             last_event: "Initialized".into(),
             dgpu_hard_disabled: false,
+            stopped_waker_paths: Vec::new(),
         }
     }
 
     pub fn apply_mode(&mut self, mode: AppMode, lock_override: bool) {
         self.config.active_mode = mode;
         self.manual_override_locked = lock_override;
+        self.failsafe_hold = false;
         self.blade_curve_state.reset();
         self.pad_curve_state.reset();
         self.pad_manual_override = None;
@@ -69,6 +74,12 @@ impl BladeController {
                 self.dgpu_hard_disabled = false;
                 let _ = self.telemetry.reinit_gpu();
             }
+        }
+
+        // Relaunch any soft-blocked wakers (e.g. wallpaper64.exe) when leaving Mobile
+        if mode != AppMode::Mobile && !self.stopped_waker_paths.is_empty() {
+            let paths = std::mem::take(&mut self.stopped_waker_paths);
+            let _ = relaunch_dgpu_wakers(&paths);
         }
 
         match mode {
@@ -91,6 +102,15 @@ impl BladeController {
 
                 // Option C Soft Layer: stop known dGPU wakers (e.g. wallpaper64.exe)
                 let stopped = stop_dgpu_wakers(&m.soft_dgpu_blocklist);
+                let mut stopped_names = Vec::with_capacity(stopped.len());
+                for s in stopped {
+                    stopped_names.push(s.name);
+                    if let Some(path) = s.exe_path {
+                        if !self.stopped_waker_paths.contains(&path) {
+                            self.stopped_waker_paths.push(path);
+                        }
+                    }
+                }
                 // Option C Hard Layer (opt-in elevated toggle)
                 if m.hard_disable_dgpu {
                     if let Ok(true) = set_dgpu_pcie_enabled(false) {
@@ -99,7 +119,7 @@ impl BladeController {
                 }
                 self.last_event = format!(
                     "Switched to Mobile (60Hz, stopped {:?}, hard_dgpu_off={})",
-                    stopped, self.dgpu_hard_disabled
+                    stopped_names, self.dgpu_hard_disabled
                 );
             }
             AppMode::Work => {
@@ -194,6 +214,16 @@ impl BladeController {
         self.last_event = "Failsafe restored: Auto fans + Pad Off".into();
     }
 
+    /// IPC RestoreAutoFans: restore Auto fans + Pad Off AND hold them there across
+    /// subsequent ticks until the user switches mode, re-enables auto-switch, or sets a manual RPM.
+    pub fn enter_failsafe_hold(&mut self) {
+        self.pad_manual_override = None;
+        self.blade_manual_override = None;
+        self.manual_override_locked = true;
+        self.failsafe_hold = true;
+        self.failsafe_restore();
+    }
+
     /// Called on Windows S0 Modern Standby resume (`PBT_APMRESUMEAUTOMATIC`).
     pub fn on_system_resume(&mut self) {
         info!("System resumed from sleep: re-initializing NVML and re-asserting profile");
@@ -217,8 +247,8 @@ impl BladeController {
             self.last_event = "One-Time 100% Top-Up complete; Battery Care re-engaged".into();
         }
 
-        // Toggleable Auto-Switching (skipped if user locked a manual override)
-        if self.config.auto_switch_enabled && !self.manual_override_locked {
+        // Toggleable Auto-Switching (skipped if user locked a manual override or failsafe hold)
+        if self.config.auto_switch_enabled && !self.manual_override_locked && !self.failsafe_hold {
             let desired_mode = self.evaluate_auto_mode(&tel, &procs);
             if desired_mode != self.config.active_mode {
                 info!("Auto-switching mode: {:?} -> {:?}", self.config.active_mode, desired_mode);
@@ -245,6 +275,12 @@ impl BladeController {
                 "Thermal Panic Guard active (CPU {:.0}C / GPU {:.0}C)",
                 tel.cpu_temp_c, tel.gpu.temp_c
             );
+        } else if self.failsafe_hold {
+            if let Some(b) = &self.blade {
+                if let Ok(rpm) = b.get_fan_rpm() {
+                    self.last_blade_rpm = rpm;
+                }
+            }
         } else {
             self.drive_fans(combined_temp);
         }
@@ -404,5 +440,27 @@ mod tests {
 
         ctrl.failsafe_restore();
         assert_eq!(*pad_mock.fan_rpm_echo.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn failsafe_hold_prevents_tick_from_reramping_fans() {
+        let blade_mock = Arc::new(MockTransport::new(RAZER_VID, BLADE_18_2023_PID));
+        let pad_mock = Arc::new(MockTransport::new(RAZER_VID, COOLING_PAD_PID));
+        let mut ctrl = BladeController::new(
+            GilletteRazerConfig::default(),
+            Some(Blade18Device::new(blade_mock)),
+            Some(CoolingPadDevice::new(pad_mock.clone())),
+        );
+
+        ctrl.apply_mode(AppMode::Gaming, true);
+        ctrl.enter_failsafe_hold();
+        let st = ctrl.tick();
+        assert!(ctrl.failsafe_hold);
+        assert_eq!(st.pad_fan_rpm, 0);
+        assert_eq!(*pad_mock.fan_rpm_echo.lock().unwrap(), 0);
+
+        // Switching mode explicitly releases failsafe_hold
+        ctrl.apply_mode(AppMode::Work, true);
+        assert!(!ctrl.failsafe_hold);
     }
 }

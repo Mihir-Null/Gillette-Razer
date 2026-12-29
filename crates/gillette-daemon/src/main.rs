@@ -76,25 +76,30 @@ fn handle_request(
             ctrl.config.auto_switch_enabled = enabled;
             if enabled {
                 ctrl.manual_override_locked = false;
+                ctrl.failsafe_hold = false;
             }
             let _ = ctrl.config.save();
             *latest_status = ctrl.tick();
             IpcResponse::Status(Box::new(latest_status.clone()))
         }
         IpcRequest::SetPadManualRpm(rpm) => {
+            if rpm.is_some() {
+                ctrl.failsafe_hold = false;
+            }
             ctrl.pad_manual_override = rpm;
             *latest_status = ctrl.tick();
             IpcResponse::Status(Box::new(latest_status.clone()))
         }
         IpcRequest::SetBladeManualRpm(rpm) => {
+            if rpm.is_some() {
+                ctrl.failsafe_hold = false;
+            }
             ctrl.blade_manual_override = rpm;
             *latest_status = ctrl.tick();
             IpcResponse::Status(Box::new(latest_status.clone()))
         }
         IpcRequest::RestoreAutoFans => {
-            ctrl.pad_manual_override = None;
-            ctrl.blade_manual_override = None;
-            ctrl.failsafe_restore();
+            ctrl.enter_failsafe_hold();
             *latest_status = ctrl.tick();
             IpcResponse::Status(Box::new(latest_status.clone()))
         }

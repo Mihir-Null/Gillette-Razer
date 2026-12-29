@@ -1,7 +1,11 @@
 /target/
+/target-msi/
 Cargo.lock
 **/*.rs.bk
 *.pdb
+*.msi
+*.wixobj
+*.wixpdb
 .vscode/
 .idea/
 status.json

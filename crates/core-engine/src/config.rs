@@ -261,6 +261,14 @@ impl Default for GilletteRazerConfig {
 }
 
 pub fn config_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata)
+                .join("gillette-razer")
+                .join("config.toml");
+        }
+    }
     if let Some(dirs) = ProjectDirs::from("io", "gilletterazer", "gillette-razer") {
         dirs.config_dir().join("config.toml")
     } else {
@@ -269,6 +277,14 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn status_json_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local)
+                .join("gillette-razer")
+                .join("status.json");
+        }
+    }
     if let Some(dirs) = ProjectDirs::from("io", "gilletterazer", "gillette-razer") {
         dirs.data_local_dir().join("status.json")
     } else {

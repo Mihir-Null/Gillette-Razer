@@ -5,8 +5,6 @@ use clap::{Parser, Subcommand, ValueEnum};
 use core_engine::config::{AppMode, GilletteRazerConfig};
 use core_engine::ipc::{send_ipc, IpcRequest, IpcResponse};
 use razer_hid::blade18::Blade18Device;
-use razer_hid::transport::HidTransport;
-use std::sync::atomic::{AtomicBool, Ordering};
 use razer_hid::cooling_pad::CoolingPadDevice;
 use razer_hid::{BLADE_18_2023_PID, COOLING_PAD_PID, RAZER_VID};
 use std::sync::Arc;

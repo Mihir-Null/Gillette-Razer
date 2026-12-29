@@ -12,19 +12,46 @@ use tracing::{info, warn};
 
 pub const RTX_4090_HWID_MATCH: &str = r"PCI\VEN_10DE&DEV_2757&SUBSYS_30071A58";
 
+pub struct StoppedWaker {
+    pub name: String,
+    pub exe_path: Option<String>,
+}
+
 /// Stop known dGPU-waking background processes so the RTX 4090 enters RTD3 sleep (~0 W).
-pub fn stop_dgpu_wakers(blocklist: &[String]) -> Vec<String> {
+/// Captures executable paths beforehand so they can be relaunched on leaving Mobile mode.
+pub fn stop_dgpu_wakers(blocklist: &[String]) -> Vec<StoppedWaker> {
     let mut stopped = Vec::new();
     #[cfg(windows)]
     {
         for proc_name in blocklist {
+            let stem = proc_name.strip_suffix(".exe").unwrap_or(proc_name);
+            let exe_path = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!(
+                        "(Get-Process -Name '{}' -ErrorAction SilentlyContinue | Select-Object -First 1).Path",
+                        stem.replace('\'', "''")
+                    ),
+                ])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if s.is_empty() { None } else { Some(s) }
+                });
+
             let out = Command::new("taskkill")
                 .args(["/IM", proc_name, "/F"])
                 .output();
             if let Ok(o) = out {
                 if o.status.success() {
                     info!("Stopped dGPU-waking process for Mobile mode: {}", proc_name);
-                    stopped.push(proc_name.clone());
+                    stopped.push(StoppedWaker {
+                        name: proc_name.clone(),
+                        exe_path,
+                    });
                 }
             }
         }
@@ -32,10 +59,39 @@ pub fn stop_dgpu_wakers(blocklist: &[String]) -> Vec<String> {
     #[cfg(not(windows))]
     {
         for p in blocklist {
-            stopped.push(p.clone());
+            stopped.push(StoppedWaker {
+                name: p.clone(),
+                exe_path: None,
+            });
         }
     }
     stopped
+}
+
+/// Relaunch previously stopped dGPU-waking executables when returning to Work/Gaming.
+pub fn relaunch_dgpu_wakers(paths: &[String]) -> Vec<String> {
+    let mut relaunched = Vec::new();
+    #[cfg(windows)]
+    {
+        for path in paths {
+            if std::path::Path::new(path).exists() {
+                match Command::new(path).spawn() {
+                    Ok(_) => {
+                        info!("Relaunched process after leaving Mobile mode: {}", path);
+                        relaunched.push(path.clone());
+                    }
+                    Err(e) => warn!("Failed to relaunch {}: {}", path, e),
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for p in paths {
+            relaunched.push(p.clone());
+        }
+    }
+    relaunched
 }
 
 /// Hard-disable or re-enable the RTX 4090 PCIe device (Option C strict toggle, requires elevation).
