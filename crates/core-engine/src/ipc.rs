@@ -68,7 +68,7 @@ pub fn send_ipc(port: u16, req: &IpcRequest) -> Result<IpcResponse> {
         &format!("127.0.0.1:{}", port).parse()?,
         Duration::from_millis(800),
     )?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
 
     let mut line = serde_json::to_string(req)?;

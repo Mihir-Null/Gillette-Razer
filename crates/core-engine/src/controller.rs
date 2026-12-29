@@ -238,7 +238,23 @@ impl BladeController {
     pub fn tick(&mut self) -> DaemonStatus {
         let tel = self.telemetry.poll();
         let procs = self.telemetry.running_process_names();
-        let conflicts = detect_conflicts(&procs);
+        let mut conflicts = detect_conflicts(&procs);
+
+        // Surface Blade 18 USB-C PD shadowing quirk (AC=true yet GPU capped <100W)
+        if tel.ac_online
+            && tel.gpu.available
+            && tel.gpu.enforced_limit_w > 0.0
+            && tel.gpu.enforced_limit_w < 100.0
+        {
+            conflicts.push(win_platform::conflicts::ConflictWarning {
+                name: "USB-C PD Shadowing".into(),
+                severity: "HIGH".into(),
+                advice: format!(
+                    "GPU capped at {:.0} W while AC=true — laptop appears latched on USB-C PD. Briefly unplug USB-C PD to re-handshake the 330 W barrel brick.",
+                    tel.gpu.enforced_limit_w
+                ),
+            });
+        }
 
         // One-time 100% top-up auto-resets once battery reaches 99%
         if self.config.battery_care.one_time_full_charge && tel.battery_pct >= 99 {
@@ -317,7 +333,10 @@ impl BladeController {
     }
 
     fn evaluate_auto_mode(&self, tel: &telemetry::SystemTelemetry, procs: &[String]) -> AppMode {
-        if !tel.ac_online && self.config.auto_switch.switch_to_mobile_on_battery {
+        let low_watt_pd = tel.gpu.available
+            && tel.gpu.enforced_limit_w > 0.0
+            && tel.gpu.enforced_limit_w < 100.0;
+        if (!tel.ac_online || low_watt_pd) && self.config.auto_switch.switch_to_mobile_on_battery {
             return AppMode::Mobile;
         }
         if tel.ac_online && self.config.auto_switch.switch_to_gaming_on_game {

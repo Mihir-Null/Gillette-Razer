@@ -46,18 +46,50 @@ pub fn stop_dgpu_wakers(blocklist: &[String]) -> Vec<StoppedWaker> {
                     if s.is_empty() { None } else { Some(s) }
                 });
 
-            let out = Command::new("taskkill")
-                .args(["/IM", proc_name, "/F"])
+            // Try graceful close (WM_CLOSE) first so apps like Wallpaper Engine
+            // don't show an "unclean shutdown" warning on relaunch.
+            let mut stopped_ok = false;
+            if let Ok(o) = Command::new("taskkill")
+                .args(["/IM", proc_name])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            if let Ok(o) = out {
+                .output()
+            {
                 if o.status.success() {
-                    info!("Stopped dGPU-waking process for Mobile mode: {}", proc_name);
-                    stopped.push(StoppedWaker {
-                        name: proc_name.clone(),
-                        exe_path,
-                    });
+                    stopped_ok = true;
+                    std::thread::sleep(std::time::Duration::from_millis(800));
                 }
+            }
+
+            // Fall back to force kill only if the process didn't exit cleanly.
+            let still_running = Command::new("tasklist")
+                .args(["/FI", &format!("IMAGENAME eq {}", proc_name), "/NH"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .to_ascii_lowercase()
+                        .contains(&proc_name.to_ascii_lowercase())
+                })
+                .unwrap_or(false);
+
+            if still_running {
+                if let Ok(o) = Command::new("taskkill")
+                    .args(["/IM", proc_name, "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                {
+                    if o.status.success() {
+                        stopped_ok = true;
+                    }
+                }
+            }
+
+            if stopped_ok {
+                info!("Stopped dGPU-waking process for Mobile mode: {}", proc_name);
+                stopped.push(StoppedWaker {
+                    name: proc_name.clone(),
+                    exe_path,
+                });
             }
         }
     }
