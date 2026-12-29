@@ -1,0 +1,408 @@
+//! Central hardware & thermal orchestrator with mandatory failsafe watchdog.
+
+use crate::config::{AppMode, GilletteRazerConfig, FanControlMode};
+use crate::curve::CurveState;
+use crate::ipc::{write_yasb_status, DaemonStatus};
+use chrono::Utc;
+use razer_hid::blade18::{Blade18Device, KeyboardEffect, PerfMode};
+use razer_hid::cooling_pad::{CoolingPadDevice, PadRgbEffect, PAD_MAX_RPM};
+use telemetry::system::TelemetryCollector;
+use tracing::{error, info, warn};
+use win_platform::conflicts::detect_conflicts;
+use win_platform::dgpu::{set_dgpu_pcie_enabled, stop_dgpu_wakers};
+use win_platform::display::set_internal_panel_refresh_hz;
+use win_platform::power::apply_windows_power;
+
+const PANIC_CPU_TEMP_C: f32 = 96.0;
+const PANIC_GPU_TEMP_C: f32 = 86.0;
+
+pub struct BladeController {
+    pub config: GilletteRazerConfig,
+    pub blade: Option<Blade18Device>,
+    pub pad: Option<CoolingPadDevice>,
+    telemetry: TelemetryCollector,
+    blade_curve_state: CurveState,
+    pad_curve_state: CurveState,
+    pub manual_override_locked: bool,
+    pub pad_manual_override: Option<u16>,
+    pub blade_manual_override: Option<u16>,
+    last_blade_rpm: u16,
+    last_pad_rpm: u16,
+    last_event: String,
+    dgpu_hard_disabled: bool,
+}
+
+impl BladeController {
+    pub fn new(
+        config: GilletteRazerConfig,
+        blade: Option<Blade18Device>,
+        pad: Option<CoolingPadDevice>,
+    ) -> Self {
+        Self {
+            config,
+            blade,
+            pad,
+            telemetry: TelemetryCollector::new(),
+            blade_curve_state: CurveState::default(),
+            pad_curve_state: CurveState::default(),
+            manual_override_locked: false,
+            pad_manual_override: None,
+            blade_manual_override: None,
+            last_blade_rpm: 0,
+            last_pad_rpm: 0,
+            last_event: "Initialized".into(),
+            dgpu_hard_disabled: false,
+        }
+    }
+
+    pub fn apply_mode(&mut self, mode: AppMode, lock_override: bool) {
+        self.config.active_mode = mode;
+        self.manual_override_locked = lock_override;
+        self.blade_curve_state.reset();
+        self.pad_curve_state.reset();
+        self.pad_manual_override = None;
+        self.blade_manual_override = None;
+
+        // Re-enable RTX 4090 PCIe device if leaving Mobile Hard-Off
+        if mode != AppMode::Mobile && self.dgpu_hard_disabled {
+            if let Ok(true) = set_dgpu_pcie_enabled(true) {
+                self.dgpu_hard_disabled = false;
+                let _ = self.telemetry.reinit_gpu();
+            }
+        }
+
+        match mode {
+            AppMode::Mobile => {
+                let m = self.config.mobile.clone();
+                if let Some(b) = &self.blade {
+                    let _ = b.set_perf_mode(m.ec_perf_mode, false);
+                    let _ = b.set_keyboard_brightness(m.keyboard_brightness);
+                    let _ = b.set_logo_on(m.logo_on);
+                }
+                if let Some(p) = &self.pad {
+                    let _ = p.set_fan_off();
+                    self.last_pad_rpm = 0;
+                    if m.pad_rgb_off {
+                        let _ = p.set_effect(PadRgbEffect::Off, [0, 0, 0]);
+                    }
+                }
+                let _ = set_internal_panel_refresh_hz(m.display_refresh_hz);
+                let _ = apply_windows_power(m.windows_power_overlay, m.disable_cpu_boost_on_dc);
+
+                // Option C Soft Layer: stop known dGPU wakers (e.g. wallpaper64.exe)
+                let stopped = stop_dgpu_wakers(&m.soft_dgpu_blocklist);
+                // Option C Hard Layer (opt-in elevated toggle)
+                if m.hard_disable_dgpu {
+                    if let Ok(true) = set_dgpu_pcie_enabled(false) {
+                        self.dgpu_hard_disabled = true;
+                    }
+                }
+                self.last_event = format!(
+                    "Switched to Mobile (60Hz, stopped {:?}, hard_dgpu_off={})",
+                    stopped, self.dgpu_hard_disabled
+                );
+            }
+            AppMode::Work => {
+                let w = self.config.work.clone();
+                self.apply_active_mode(&w, "Work");
+            }
+            AppMode::Gaming => {
+                let g = self.config.gaming.clone();
+                self.apply_active_mode(&g, "Gaming (HyperBoost)");
+            }
+        }
+
+        self.apply_battery_care();
+        let _ = self.config.save();
+        info!("{}", self.last_event);
+    }
+
+    fn apply_active_mode(&mut self, m: &crate::config::ActiveModeConfig, label: &str) {
+        if let Some(b) = &self.blade {
+            let manual_fans = matches!(m.blade_fan_mode, FanControlMode::Curve | FanControlMode::Manual(_));
+            let _ = b.set_perf_mode(m.ec_perf_mode, manual_fans);
+            if m.ec_perf_mode == PerfMode::Custom {
+                let _ = b.set_cpu_boost(m.cpu_boost);
+                let _ = b.set_gpu_boost(m.gpu_boost);
+            }
+            let _ = b.set_keyboard_brightness(m.keyboard_brightness);
+            let _ = b.set_logo_on(m.logo_on);
+        }
+        let _ = set_internal_panel_refresh_hz(m.display_refresh_hz);
+        let _ = apply_windows_power(m.windows_power_overlay, false);
+        self.apply_lighting();
+        self.last_event = format!("Switched to {}", label);
+    }
+
+    pub fn apply_battery_care(&mut self) {
+        if let Some(b) = &self.blade {
+            let enabled = self.config.battery_care.enabled && !self.config.battery_care.one_time_full_charge;
+            let limit = self.config.battery_care.limit_percent;
+            if let Err(e) = b.set_battery_care(enabled, limit) {
+                warn!("Failed to apply Battery Care: {}", e);
+            }
+        }
+    }
+
+    pub fn apply_lighting(&mut self) {
+        let l = self.config.lighting.clone();
+        if let Some(b) = &self.blade {
+            let _ = b.set_keyboard_effect(l.keyboard_effect, l.keyboard_color);
+        }
+        if let Some(p) = &self.pad {
+            let _ = p.set_brightness(l.pad_brightness);
+            if l.pad_effect != PadRgbEffect::ThermalMeter {
+                let _ = p.set_effect(l.pad_effect, l.pad_color);
+            }
+        }
+    }
+
+    pub fn set_lighting_direct(
+        &mut self,
+        kb_brightness: u8,
+        kb_effect: KeyboardEffect,
+        kb_color: [u8; 3],
+        logo_on: bool,
+        pad_effect: PadRgbEffect,
+        pad_color: [u8; 3],
+        pad_brightness: u8,
+    ) {
+        self.config.lighting.keyboard_effect = kb_effect;
+        self.config.lighting.keyboard_color = kb_color;
+        self.config.lighting.pad_effect = pad_effect;
+        self.config.lighting.pad_color = pad_color;
+        self.config.lighting.pad_brightness = pad_brightness;
+
+        if let Some(b) = &self.blade {
+            let _ = b.set_keyboard_brightness(kb_brightness);
+            let _ = b.set_logo_on(logo_on);
+        }
+        self.apply_lighting();
+        let _ = self.config.save();
+    }
+
+    /// Emergency / shutdown failsafe: revert Blade 18 to EC Auto fans and stop Cooling Pad.
+    pub fn failsafe_restore(&mut self) {
+        warn!("Executing thermal failsafe: restoring Blade Auto fans and stopping Cooling Pad");
+        if let Some(b) = &self.blade {
+            let _ = b.restore_auto_fans();
+        }
+        if let Some(p) = &self.pad {
+            let _ = p.set_fan_off();
+            self.last_pad_rpm = 0;
+        }
+        self.last_event = "Failsafe restored: Auto fans + Pad Off".into();
+    }
+
+    /// Called on Windows S0 Modern Standby resume (`PBT_APMRESUMEAUTOMATIC`).
+    pub fn on_system_resume(&mut self) {
+        info!("System resumed from sleep: re-initializing NVML and re-asserting profile");
+        let _ = self.telemetry.reinit_gpu();
+        if self.config.reassert_on_resume {
+            let mode = self.config.active_mode;
+            self.apply_mode(mode, self.manual_override_locked);
+        }
+    }
+
+    /// Main periodic control tick (runs every `poll_interval_ms`).
+    pub fn tick(&mut self) -> DaemonStatus {
+        let tel = self.telemetry.poll();
+        let procs = self.telemetry.running_process_names();
+        let conflicts = detect_conflicts(&procs);
+
+        // One-time 100% top-up auto-resets once battery reaches 99%
+        if self.config.battery_care.one_time_full_charge && tel.battery_pct >= 99 {
+            self.config.battery_care.one_time_full_charge = false;
+            self.apply_battery_care();
+            self.last_event = "One-Time 100% Top-Up complete; Battery Care re-engaged".into();
+        }
+
+        // Toggleable Auto-Switching (skipped if user locked a manual override)
+        if self.config.auto_switch_enabled && !self.manual_override_locked {
+            let desired_mode = self.evaluate_auto_mode(&tel, &procs);
+            if desired_mode != self.config.active_mode {
+                info!("Auto-switching mode: {:?} -> {:?}", self.config.active_mode, desired_mode);
+                self.apply_mode(desired_mode, false);
+            }
+        }
+
+        // Thermal panic guard
+        let combined_temp = tel.cpu_temp_c.max(tel.gpu.temp_c);
+        if tel.cpu_temp_c >= PANIC_CPU_TEMP_C || tel.gpu.temp_c >= PANIC_GPU_TEMP_C {
+            error!(
+                "THERMAL PANIC (CPU {:.1}C / GPU {:.1}C): forcing max cooling!",
+                tel.cpu_temp_c, tel.gpu.temp_c
+            );
+            if let Some(p) = &self.pad {
+                if let Ok(rpm) = p.set_rpm(PAD_MAX_RPM) {
+                    self.last_pad_rpm = rpm;
+                }
+            }
+            if let Some(b) = &self.blade {
+                let _ = b.restore_auto_fans();
+            }
+            self.last_event = format!(
+                "Thermal Panic Guard active (CPU {:.0}C / GPU {:.0}C)",
+                tel.cpu_temp_c, tel.gpu.temp_c
+            );
+        } else {
+            self.drive_fans(combined_temp);
+        }
+
+        // Update Cooling Pad live ThermalMeter LEDs when active (and not in Mobile mode)
+        if self.config.active_mode != AppMode::Mobile
+            && self.config.lighting.pad_effect == PadRgbEffect::ThermalMeter
+        {
+            if let Some(p) = &self.pad {
+                let _ = p.render_thermal_meter(combined_temp);
+            }
+        }
+
+        let status = DaemonStatus {
+            active_mode: self.config.active_mode,
+            auto_switch_enabled: self.config.auto_switch_enabled,
+            manual_override_locked: self.manual_override_locked,
+            blade_connected: self.blade.is_some(),
+            pad_connected: self.pad.is_some(),
+            blade_fan_rpm: self.last_blade_rpm,
+            pad_fan_rpm: self.last_pad_rpm,
+            battery_care_enabled: self.config.battery_care.enabled,
+            battery_care_limit: self.config.battery_care.limit_percent,
+            one_time_full_charge: self.config.battery_care.one_time_full_charge,
+            hard_disable_dgpu: self.config.mobile.hard_disable_dgpu,
+            telemetry: tel,
+            conflicts,
+            last_event: self.last_event.clone(),
+            updated_at_iso: Utc::now().to_rfc3339(),
+        };
+
+        let _ = write_yasb_status(&status);
+        status
+    }
+
+    fn evaluate_auto_mode(&self, tel: &telemetry::SystemTelemetry, procs: &[String]) -> AppMode {
+        if !tel.ac_online && self.config.auto_switch.switch_to_mobile_on_battery {
+            return AppMode::Mobile;
+        }
+        if tel.ac_online && self.config.auto_switch.switch_to_gaming_on_game {
+            let lower_procs: Vec<String> = procs.iter().map(|s| s.to_ascii_lowercase()).collect();
+            for gp in &self.config.auto_switch.game_processes {
+                let g = gp.to_ascii_lowercase();
+                if lower_procs.iter().any(|p| p == &g) {
+                    return AppMode::Gaming;
+                }
+            }
+        }
+        if tel.ac_online && self.config.auto_switch.switch_to_work_on_ac {
+            return AppMode::Work;
+        }
+        self.config.active_mode
+    }
+
+    fn drive_fans(&mut self, combined_temp: f32) {
+        // Cooling Pad control
+        if let Some(manual_rpm) = self.pad_manual_override {
+            if let Some(p) = &self.pad {
+                if let Ok(q) = p.set_rpm(manual_rpm) {
+                    self.last_pad_rpm = q;
+                }
+            }
+        } else {
+            let target_pad = match self.config.active_mode {
+                AppMode::Mobile => Some(0),
+                AppMode::Work => match self.config.work.cooling_pad_mode {
+                    FanControlMode::Curve => {
+                        Some(self.pad_curve_state.update(combined_temp, &self.config.work.cooling_pad_curve))
+                    }
+                    FanControlMode::Manual(r) => Some(r),
+                    FanControlMode::Off => Some(0),
+                    FanControlMode::Auto => None,
+                },
+                AppMode::Gaming => match self.config.gaming.cooling_pad_mode {
+                    FanControlMode::Curve => {
+                        Some(self.pad_curve_state.update(combined_temp, &self.config.gaming.cooling_pad_curve))
+                    }
+                    FanControlMode::Manual(r) => Some(r),
+                    FanControlMode::Off => Some(0),
+                    FanControlMode::Auto => None,
+                },
+            };
+            if let (Some(rpm), Some(p)) = (target_pad, &self.pad) {
+                if let Ok(q) = p.set_rpm(rpm) {
+                    self.last_pad_rpm = q;
+                }
+            }
+        }
+
+        // Blade 18 internal fan control
+        if let Some(manual_rpm) = self.blade_manual_override {
+            if let Some(b) = &self.blade {
+                if let Ok(q) = b.set_fan_rpm(manual_rpm) {
+                    self.last_blade_rpm = q;
+                }
+            }
+        } else {
+            let target_blade = match self.config.active_mode {
+                AppMode::Mobile => None,
+                AppMode::Work => match self.config.work.blade_fan_mode {
+                    FanControlMode::Curve => {
+                        Some(self.blade_curve_state.update(combined_temp, &self.config.work.blade_fan_curve))
+                    }
+                    FanControlMode::Manual(r) => Some(r),
+                    _ => None,
+                },
+                AppMode::Gaming => match self.config.gaming.blade_fan_mode {
+                    FanControlMode::Curve => {
+                        Some(self.blade_curve_state.update(combined_temp, &self.config.gaming.blade_fan_curve))
+                    }
+                    FanControlMode::Manual(r) => Some(r),
+                    _ => None,
+                },
+            };
+            if let (Some(rpm), Some(b)) = (target_blade, &self.blade) {
+                if let Ok(q) = b.set_fan_rpm(rpm) {
+                    self.last_blade_rpm = q;
+                }
+            } else if let Some(b) = &self.blade {
+                if let Ok(rpm) = b.get_fan_rpm() {
+                    self.last_blade_rpm = rpm;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BladeController {
+    fn drop(&mut self) {
+        self.failsafe_restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use razer_hid::transport::MockTransport;
+    use razer_hid::{BLADE_18_2023_PID, COOLING_PAD_PID, RAZER_VID};
+    use std::sync::Arc;
+
+    #[test]
+    fn mode_switching_and_failsafe_on_mock_hardware() {
+        let blade_mock = Arc::new(MockTransport::new(RAZER_VID, BLADE_18_2023_PID));
+        let pad_mock = Arc::new(MockTransport::new(RAZER_VID, COOLING_PAD_PID));
+        let mut ctrl = BladeController::new(
+            GilletteRazerConfig::default(),
+            Some(Blade18Device::new(blade_mock)),
+            Some(CoolingPadDevice::new(pad_mock.clone())),
+        );
+
+        ctrl.apply_mode(AppMode::Gaming, true);
+        assert_eq!(ctrl.config.active_mode, AppMode::Gaming);
+
+        ctrl.apply_mode(AppMode::Mobile, true);
+        assert_eq!(ctrl.config.active_mode, AppMode::Mobile);
+        assert_eq!(*pad_mock.fan_rpm_echo.lock().unwrap(), 0);
+
+        ctrl.failsafe_restore();
+        assert_eq!(*pad_mock.fan_rpm_echo.lock().unwrap(), 0);
+    }
+}

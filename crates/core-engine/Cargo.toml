@@ -1,0 +1,16 @@
+[package]
+name = "core-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+directories.workspace = true
+razer-hid = { path = "../razer-hid" }
+serde.workspace = true
+serde_json.workspace = true
+telemetry = { path = "../telemetry" }
+toml.workspace = true
+tracing.workspace = true
+win-platform = { path = "../win-platform" }

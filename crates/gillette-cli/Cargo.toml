@@ -1,0 +1,12 @@
+[package]
+name = "gillette-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+core-engine = { path = "../core-engine" }
+razer-hid = { path = "../razer-hid" }
+serde_json.workspace = true
+telemetry = { path = "../telemetry" }

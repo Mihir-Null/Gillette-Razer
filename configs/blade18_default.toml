@@ -1,0 +1,161 @@
+# Gillette-Razer default configuration for Razer Blade 18 (2023, RZ09-0484UEH4)
+# Copy to %APPDATA%\gillette-razer\config.toml (auto-created on first run)
+
+active_mode = "Work"
+auto_switch_enabled = true
+reassert_on_resume = true
+poll_interval_ms = 1500
+ipc_port = 48490
+
+[battery_care]
+enabled = true
+limit_percent = 80
+one_time_full_charge = false
+
+[auto_switch]
+# Switch to Mobile automatically on battery or USB-C PD (<110W)
+switch_to_mobile_on_battery = true
+# Switch to Work when barrel AC is connected
+switch_to_work_on_ac = true
+# Switch to Gaming when any listed process is running (requires AC)
+switch_to_gaming_on_game = true
+game_processes = [
+    "steamapps",
+    "eldenring.exe",
+    "cyberpunk2077.exe",
+    "factorio.exe",
+    "javaw.exe",
+    "mtga.exe",
+]
+
+[mobile]
+ec_perf_mode = "Silent"
+cpu_boost = "Low"
+gpu_boost = "Low"
+blade_fan_mode = "Auto"
+cooling_pad_mode = "Off"
+display_refresh_hz = 60
+windows_power_overlay = "BestPowerEfficiency"
+disable_cpu_boost_on_dc = true
+keyboard_brightness = 0
+logo_on = false
+pad_rgb_off = true
+# Option C: Soft dGPU enforcement (always active in Mobile)
+soft_dgpu_blocklist = [
+    "wallpaper64.exe",
+    "wallpaper32.exe",
+    "NVIDIA Overlay.exe",
+]
+# Option C: Opt-in Hard PCIe Disable of RTX 4090 (requires elevation; off by default)
+hard_disable_dgpu = false
+
+[work]
+ec_perf_mode = "Custom"
+cpu_boost = "High"
+gpu_boost = "Medium"
+blade_fan_mode = "Curve"
+cooling_pad_mode = "Curve"
+display_refresh_hz = 240
+windows_power_overlay = "Balanced"
+keyboard_brightness = 35
+logo_on = true
+# Quiet sealed-pad baseline: moves air at low pitch so internal fans stay silent
+[work.cooling_pad_curve]
+hysteresis_up_c = 2.5
+hysteresis_down_c = 3.5
+max_step_rpm_per_tick = 150
+smoothing_alpha = 0.25
+points = [
+    [35.0, 650],
+    [55.0, 950],
+    [70.0, 1400],
+    [80.0, 2100],
+    [88.0, 2800],
+]
+# Conservative internal Blade fan curve (avoids whine during ripgrep/Emacs bursts)
+[work.blade_fan_curve]
+hysteresis_up_c = 3.0
+hysteresis_down_c = 4.0
+max_step_rpm_per_tick = 200
+smoothing_alpha = 0.20
+points = [
+    [45.0, 3200],
+    [68.0, 3400],
+    [78.0, 3900],
+    [86.0, 4500],
+    [93.0, 5100],
+]
+
+[gaming]
+# HyperBoost emulation: Custom CPU Boost + GPU High unlocks full 175W TGP + nvpcf
+ec_perf_mode = "Custom"
+cpu_boost = "Boost"
+gpu_boost = "High"
+blade_fan_mode = "Curve"
+cooling_pad_mode = "Curve"
+display_refresh_hz = 240
+windows_power_overlay = "BestPerformance"
+keyboard_brightness = 80
+logo_on = true
+# Cooling pad blasts to 3200 RPM under load (adapted from user's FanControl Graph curve)
+[gaming.cooling_pad_curve]
+hysteresis_up_c = 2.0
+hysteresis_down_c = 2.0
+max_step_rpm_per_tick = 300
+smoothing_alpha = 0.40
+points = [
+    [20.0, 1000],
+    [60.0, 1800],
+    [72.0, 2600],
+    [80.0, 3200],
+]
+# Wear-conscious Blade internal curve: caps normal gaming plateau at 4500-4600 RPM
+# while pad handles bulk static pressure; reserves 5200 RPM for thermal ceiling only
+[gaming.blade_fan_curve]
+hysteresis_up_c = 2.5
+hysteresis_down_c = 3.5
+max_step_rpm_per_tick = 250
+smoothing_alpha = 0.30
+points = [
+    [45.0, 3400],
+    [65.0, 4000],
+    [76.0, 4500],
+    [83.0, 4800],
+    [92.0, 5200],
+]
+
+[lighting]
+keyboard_effect = "Static"
+keyboard_color = [68, 214, 44]
+pad_effect = "ThermalMeter"
+pad_color = [68, 214, 44]
+pad_brightness = 180
+lights_always_on = false
+
+[[keyboard_presets]]
+name = "White"
+color = [255, 255, 255]
+
+[[keyboard_presets]]
+name = "Razer Green"
+color = [68, 214, 44]
+
+[[keyboard_presets]]
+name = "Red"
+color = [255, 0, 0]
+
+[[keyboard_presets]]
+name = "Blue"
+color = [0, 80, 255]
+
+[[keyboard_presets]]
+name = "Purple"
+color = [128, 0, 255]
+
+[[keyboard_presets]]
+name = "Sunset"
+color = [255, 110, 40]
+
+[[keyboard_presets]]
+name = "Ocean"
+color = [0, 180, 255]

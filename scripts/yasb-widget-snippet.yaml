@@ -1,0 +1,17 @@
+# Drop-in YASB custom widget reading %LOCALAPPDATA%\gillette-razer\status.json
+# Add `gilletterazer` to your YASB bar's `widgets:` list.
+
+widgets:
+  gilletterazer:
+    type: "yasb.custom.CustomWidget"
+    options:
+      label: "<span>⚡ {data[active_mode]}</span> · {data[telemetry][gpu][temp_c]:.0f}°C · Pad {data[pad_fan_rpm]} RPM"
+      label_alt: "CPU {data[telemetry][cpu_temp_c]:.0f}°C · GPU {data[telemetry][gpu][power_w]:.0f}/{data[telemetry][gpu][enforced_limit_w]:.0f}W · Batt {data[telemetry][battery_pct]}%"
+      class_name: "gilletterazer-widget"
+      exec_options:
+        run_cmd: "powershell -NoProfile -Command \"Get-Content $env:LOCALAPPDATA\\gillette-razer\\status.json -Raw\""
+        run_interval: 2500
+        return_format: "json"
+      callbacks:
+        on_left: "toggle_label"
+        on_right: "exec C:\\Users\\walnu\\AppData\\Local\\Gillette-Razer\\gillette-gui.exe"
