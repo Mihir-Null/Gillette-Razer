@@ -180,7 +180,7 @@ pub mod win32 {
                 ptr::null_mut(),
                 DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
             );
-            if dev_info == INVALID_HANDLE_VALUE {
+            if dev_info == INVALID_HANDLE_VALUE as isize {
                 return out;
             }
 
