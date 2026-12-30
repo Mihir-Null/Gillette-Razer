@@ -14,6 +14,7 @@ pub struct TelemetryCollector {
     battery: BatteryReader,
     smoothed_cpu_temp: f32,
     last_pid_hash: u64,
+    cached_proc_names: Vec<String>,
     tick_counter: u64,
 }
 
@@ -23,6 +24,11 @@ impl TelemetryCollector {
         sys.refresh_cpu_usage();
         sys.refresh_memory();
         let components = Components::new_with_refreshed_list();
+        let cached_proc_names = sys
+            .processes()
+            .values()
+            .map(|p| p.name().to_string_lossy().into_owned())
+            .collect();
         Self {
             sys,
             components,
@@ -30,6 +36,7 @@ impl TelemetryCollector {
             battery: BatteryReader::new(),
             smoothed_cpu_temp: 50.0,
             last_pid_hash: 0,
+            cached_proc_names,
             tick_counter: 0,
         }
     }
@@ -48,13 +55,22 @@ impl TelemetryCollector {
         let _ = self.battery.reopen();
     }
 
+    /// Returns cached process names updated only when `poll()` actually refreshes processes
+    /// (on PID-set hash change or every 10th tick), preserving battery savings.
+    pub fn cached_process_names(&self) -> &[String] {
+        &self.cached_proc_names
+    }
+
     pub fn running_process_names(&mut self) -> Vec<String> {
         self.sys.refresh_processes(ProcessesToUpdate::All, true);
-        self.sys
+        let names: Vec<String> = self
+            .sys
             .processes()
             .values()
             .map(|p| p.name().to_string_lossy().into_owned())
-            .collect()
+            .collect();
+        self.cached_proc_names = names.clone();
+        names
     }
 
     pub fn poll(&mut self) -> SystemTelemetry {
@@ -83,6 +99,12 @@ impl TelemetryCollector {
         {
             self.sys.refresh_processes(ProcessesToUpdate::All, true);
             self.last_pid_hash = pid_hash;
+            self.cached_proc_names = self
+                .sys
+                .processes()
+                .values()
+                .map(|p| p.name().to_string_lossy().into_owned())
+                .collect();
         }
 
         let cpu_usage_pct = self.sys.global_cpu_usage();

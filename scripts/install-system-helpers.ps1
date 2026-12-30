@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Installs or removes the optional GilletteCtl SYSTEM Scheduled Tasks:
     - GilletteCtlGpuBlock  (gillettectl-helper.exe --block)  : zero-wake NVIDIA UMD DLL exclusive lock
@@ -49,9 +49,13 @@ if ($Uninstall) {
 # Locate compiled gillettectl-helper.exe
 $HelperSrc = Join-Path $RepoRoot "target\release\gillettectl-helper.exe"
 if (-not (Test-Path $HelperSrc)) {
-    $LocalFallback = Join-Path $env:LOCALAPPDATA "GilletteCtl\gillettectl-helper.exe"
-    if (Test-Path $LocalFallback) {
-        $HelperSrc = $LocalFallback
+    $Fallbacks = @(
+        (Join-Path $env:ProgramFiles "GilletteCtl\gillettectl-helper.exe"),
+        (Join-Path $env:LOCALAPPDATA "GilletteCtl\gillettectl-helper.exe")
+    )
+    $Found = $Fallbacks | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($Found) {
+        $HelperSrc = $Found
     } else {
         throw "Missing gillettectl-helper.exe — run 'cargo build --release --workspace' first."
     }

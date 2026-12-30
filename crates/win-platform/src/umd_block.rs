@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 pub const WANT_EVENT_NAME: &str = r"Global\GilletteCtlBlockGpuWant";
 pub const NUDGE_EVENT_NAME: &str = r"Global\GilletteCtlBlockGpuNudge";
+pub const HOLDING_EVENT_NAME: &str = r"Global\GilletteCtlBlockGpuHolding";
 
 pub const ASLEEP_SECS: u64 = 5;
 pub const AWAKE_RELEASE_SECS: u64 = 20;
@@ -105,6 +106,8 @@ pub struct UmdBlockClient {
     want_event: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(windows)]
     nudge_event: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    holding_event: Option<windows_sys::Win32::Foundation::HANDLE>,
     last_want: Option<bool>,
 }
 
@@ -119,9 +122,11 @@ impl UmdBlockClient {
         {
             use windows_sys::Win32::Foundation::CloseHandle;
             use windows_sys::Win32::System::Threading::{OpenEventW, EVENT_MODIFY_STATE};
+            const SYNCHRONIZE: u32 = 0x0010_0000;
 
             let want_w: Vec<u16> = WANT_EVENT_NAME.encode_utf16().chain(Some(0)).collect();
             let nudge_w: Vec<u16> = NUDGE_EVENT_NAME.encode_utf16().chain(Some(0)).collect();
+            let hold_w: Vec<u16> = HOLDING_EVENT_NAME.encode_utf16().chain(Some(0)).collect();
 
             unsafe {
                 let want = OpenEventW(EVENT_MODIFY_STATE, 0, want_w.as_ptr());
@@ -133,9 +138,16 @@ impl UmdBlockClient {
                     CloseHandle(want);
                     return None;
                 }
+                let holding = OpenEventW(SYNCHRONIZE, 0, hold_w.as_ptr());
+                let holding_event = if holding.is_null() {
+                    None
+                } else {
+                    Some(holding)
+                };
                 Some(Self {
                     want_event: want,
                     nudge_event: nudge,
+                    holding_event,
                     last_want: None,
                 })
             }
@@ -176,6 +188,20 @@ impl UmdBlockClient {
     pub fn is_wanting(&self) -> bool {
         self.last_want.unwrap_or(false)
     }
+
+    /// Returns true if the `SYSTEM` helper is currently holding exclusive DLL locks.
+    /// Falls back to `false` if connected to an older helper that doesn't expose the holding event.
+    pub fn is_holding(&self) -> bool {
+        #[cfg(windows)]
+        {
+            if let Some(h) = self.holding_event {
+                use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+                use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                return unsafe { WaitForSingleObject(h, 0) == WAIT_OBJECT_0 };
+            }
+        }
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -187,6 +213,9 @@ impl Drop for UmdBlockClient {
             // Release lock on daemon exit so the GPU is never left locked.
             ResetEvent(self.want_event);
             SetEvent(self.nudge_event);
+            if let Some(h) = self.holding_event.take() {
+                CloseHandle(h);
+            }
             CloseHandle(self.want_event);
             CloseHandle(self.nudge_event);
         }
@@ -365,11 +394,14 @@ pub fn run_helper_loop() -> anyhow::Result<()> {
         CreateEventW, WaitForSingleObject,
     };
 
-    // Allow Authenticated Users (AU) to signal/reset the named events (EVENT_MODIFY_STATE + SYNCHRONIZE)
-    // while SYSTEM retains full control.
+    // Allow Authenticated Users (AU) to signal/reset Want/Nudge (EVENT_MODIFY_STATE + SYNCHRONIZE)
+    // and read-only SYNCHRONIZE on Holding while SYSTEM retains full control.
     const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;AU)";
+    const SDDL_RO: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)";
     let sddl_w: Vec<u16> = SDDL.encode_utf16().chain(Some(0)).collect();
+    let sddl_ro_w: Vec<u16> = SDDL_RO.encode_utf16().chain(Some(0)).collect();
     let mut sd_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut sd_ro_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl_w.as_ptr(),
@@ -378,7 +410,20 @@ pub fn run_helper_loop() -> anyhow::Result<()> {
             std::ptr::null_mut(),
         )
     };
+    let ok_ro = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_ro_w.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut sd_ro_ptr,
+            std::ptr::null_mut(),
+        )
+    };
     if ok == 0 || sd_ptr.is_null() {
+        if !sd_ro_ptr.is_null() {
+            unsafe {
+                LocalFree(sd_ro_ptr);
+            }
+        }
         anyhow::bail!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
     }
 
@@ -387,14 +432,28 @@ pub fn run_helper_loop() -> anyhow::Result<()> {
         lpSecurityDescriptor: sd_ptr,
         bInheritHandle: 0,
     };
+    let sa_ro = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_ro_ptr,
+        bInheritHandle: 0,
+    };
 
     let want_w: Vec<u16> = WANT_EVENT_NAME.encode_utf16().chain(Some(0)).collect();
     let nudge_w: Vec<u16> = NUDGE_EVENT_NAME.encode_utf16().chain(Some(0)).collect();
+    let hold_w: Vec<u16> = HOLDING_EVENT_NAME.encode_utf16().chain(Some(0)).collect();
 
     let want_ev = unsafe { CreateEventW(&sa, 1 /* manual reset */, 0, want_w.as_ptr()) };
     let nudge_ev = unsafe { CreateEventW(&sa, 0 /* auto reset */, 0, nudge_w.as_ptr()) };
+    let hold_ev = if ok_ro != 0 && !sd_ro_ptr.is_null() {
+        unsafe { CreateEventW(&sa_ro, 1 /* manual reset */, 0, hold_w.as_ptr()) }
+    } else {
+        std::ptr::null_mut()
+    };
     unsafe {
         LocalFree(sd_ptr);
+        if !sd_ro_ptr.is_null() {
+            LocalFree(sd_ro_ptr);
+        }
     }
 
     if want_ev.is_null() || nudge_ev.is_null() {
@@ -437,12 +496,22 @@ pub fn run_helper_loop() -> anyhow::Result<()> {
                     }
                 }
                 if acquired > 0 {
+                    if !hold_ev.is_null() {
+                        unsafe {
+                            windows_sys::Win32::System::Threading::SetEvent(hold_ev);
+                        }
+                    }
                     info!(
                         "Acquired exclusive UMD lock on {}/{} NVIDIA DLLs",
                         acquired,
                         current_dlls.len()
                     );
                 } else {
+                    if !hold_ev.is_null() {
+                        unsafe {
+                            windows_sys::Win32::System::Threading::ResetEvent(hold_ev);
+                        }
+                    }
                     warn!("UMD lock requested, but 0 DLL handles could be opened exclusively");
                     rules.holding = false;
                 }
@@ -452,6 +521,11 @@ pub fn run_helper_loop() -> anyhow::Result<()> {
                 for h in locked_handles.drain(..) {
                     unsafe {
                         CloseHandle(h);
+                    }
+                }
+                if !hold_ev.is_null() {
+                    unsafe {
+                        windows_sys::Win32::System::Threading::ResetEvent(hold_ev);
                     }
                 }
                 info!("Released exclusive UMD lock ({} handles closed)", count);

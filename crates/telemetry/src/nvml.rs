@@ -19,7 +19,10 @@ type NvmlReturn = c_uint;
 type NvmlDevice = *mut c_void;
 
 const NVML_SUCCESS: NvmlReturn = 0;
+const NVML_ERROR_INSUFFICIENT_SIZE: NvmlReturn = 7;
 const NVML_TEMPERATURE_GPU: c_uint = 0;
+const NVML_INITIAL_PROC_CAP: usize = 64;
+const NVML_MAX_PROC_CAP: usize = 512;
 
 // NVML Clocks Throttle / Event Reason bitmasks
 const REASON_GPU_IDLE: u64 = 0x0000_0000_0000_0001;
@@ -66,6 +69,8 @@ struct NvmlState {
     get_mem_fn: unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn,
     get_throttle_fn: Option<unsafe extern "C" fn(NvmlDevice, *mut c_ulonglong) -> NvmlReturn>,
     get_graphics_procs_fn:
+        Option<unsafe extern "C" fn(NvmlDevice, *mut c_uint, *mut NvmlProcessInfo) -> NvmlReturn>,
+    get_compute_procs_fn:
         Option<unsafe extern "C" fn(NvmlDevice, *mut c_uint, *mut NvmlProcessInfo) -> NvmlReturn>,
 }
 
@@ -201,6 +206,15 @@ impl NvmlMonitor {
                 .ok()
                 .map(|s| *s);
 
+            let get_compute_procs_fn = lib
+                .get::<unsafe extern "C" fn(
+                    NvmlDevice,
+                    *mut c_uint,
+                    *mut NvmlProcessInfo,
+                ) -> NvmlReturn>(b"nvmlDeviceGetComputeRunningProcesses_v3\0")
+                .ok()
+                .map(|s| *s);
+
             if (init_fn)() != NVML_SUCCESS {
                 warn!("nvmlInit_v2 failed");
                 return false;
@@ -225,6 +239,7 @@ impl NvmlMonitor {
                 get_mem_fn,
                 get_throttle_fn,
                 get_graphics_procs_fn,
+                get_compute_procs_fn,
             });
             true
         }
@@ -344,15 +359,15 @@ impl NvmlMonitor {
             }
 
             let mut active_processes = Vec::new();
-            if let Some(pfn) = st.get_graphics_procs_fn {
-                let mut count: c_uint = 32;
-                let mut infos = vec![NvmlProcessInfo::default(); count as usize];
-                if (pfn)(st.device, &mut count, infos.as_mut_ptr()) == NVML_SUCCESS {
-                    for info in infos.into_iter().take(count as usize) {
-                        if let Some(pname) = proc_name_lookup(info.pid) {
-                            if !active_processes.contains(&pname) {
-                                active_processes.push(pname);
-                            }
+            for pfn in [st.get_graphics_procs_fn, st.get_compute_procs_fn]
+                .into_iter()
+                .flatten()
+            {
+                let infos = query_nvml_processes(st.device, pfn);
+                for info in infos {
+                    if let Some(pname) = proc_name_lookup(info.pid) {
+                        if !active_processes.contains(&pname) {
+                            active_processes.push(pname);
                         }
                     }
                 }
@@ -380,5 +395,62 @@ impl NvmlMonitor {
 impl Default for NvmlMonitor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Queries NVML graphics/compute process lists with automatic buffer growth on
+/// `NVML_ERROR_INSUFFICIENT_SIZE` (up to `NVML_MAX_PROC_CAP`).
+fn query_nvml_processes(
+    device: NvmlDevice,
+    pfn: unsafe extern "C" fn(NvmlDevice, *mut c_uint, *mut NvmlProcessInfo) -> NvmlReturn,
+) -> Vec<NvmlProcessInfo> {
+    let mut cap = NVML_INITIAL_PROC_CAP;
+    for _ in 0..3 {
+        let mut count: c_uint = cap as c_uint;
+        let mut infos = vec![NvmlProcessInfo::default(); cap];
+        let rc = unsafe { (pfn)(device, &mut count, infos.as_mut_ptr()) };
+        if rc == NVML_SUCCESS {
+            infos.truncate((count as usize).min(infos.len()));
+            return infos;
+        }
+        if rc == NVML_ERROR_INSUFFICIENT_SIZE {
+            let needed = (count as usize).max(cap * 2).min(NVML_MAX_PROC_CAP);
+            if needed <= cap {
+                return Vec::new();
+            }
+            cap = needed;
+            continue;
+        }
+        return Vec::new();
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn mock_grow_procs(
+        _dev: NvmlDevice,
+        count: *mut c_uint,
+        infos: *mut NvmlProcessInfo,
+    ) -> NvmlReturn {
+        let requested = *count as usize;
+        if requested < 100 {
+            *count = 100;
+            return NVML_ERROR_INSUFFICIENT_SIZE;
+        }
+        *count = 2;
+        (*infos).pid = 4242;
+        (*infos.add(1)).pid = 9001;
+        NVML_SUCCESS
+    }
+
+    #[test]
+    fn grows_nvml_process_buffer_on_insufficient_size() {
+        let list = query_nvml_processes(std::ptr::null_mut(), mock_grow_procs);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].pid, 4242);
+        assert_eq!(list[1].pid, 9001);
     }
 }

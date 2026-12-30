@@ -211,6 +211,7 @@ pub fn run_hdmi_helper_loop() -> Result<()> {
 
         if want_disabled {
             let mut disabled_ids = load_disabled_ids();
+            let mut changed = false;
             for dev in &devices {
                 if !dev.disabled && pnputil_toggle(&dev.instance_id, false) {
                     if !disabled_ids
@@ -218,10 +219,13 @@ pub fn run_hdmi_helper_loop() -> Result<()> {
                         .any(|x| x.eq_ignore_ascii_case(&dev.instance_id))
                     {
                         disabled_ids.push(dev.instance_id.clone());
+                        changed = true;
                     }
                 }
             }
-            save_disabled_ids(&disabled_ids);
+            if changed {
+                save_disabled_ids(&disabled_ids);
+            }
 
             // Cold-boot settle: if GPU is in D3 for >= 8s while parent HDA PCI controller
             // is stuck in D0, cycle enable -> wait up to 20s for parent D3 -> disable.
@@ -241,7 +245,18 @@ pub fn run_hdmi_helper_loop() -> Result<()> {
                                     );
                                     pnputil_toggle(&dev.instance_id, true);
                                     let deadline = Instant::now() + Duration::from_secs(20);
+                                    let mut aborted_for_ac_or_display = false;
                                     while Instant::now() < deadline {
+                                        if !crate::dgpu_power::is_on_battery()
+                                            || crate::display::query_display_topology()
+                                                .any_display_on_nvidia
+                                        {
+                                            info!(
+                                                "Aborting HDMI cold-boot settle — AC or external NVIDIA display connected"
+                                            );
+                                            aborted_for_ac_or_display = true;
+                                            break;
+                                        }
                                         if crate::dgpu_power::read_devnode_power_state(parent_id)
                                             .is_asleep_d3()
                                         {
@@ -250,7 +265,9 @@ pub fn run_hdmi_helper_loop() -> Result<()> {
                                         }
                                         std::thread::sleep(Duration::from_secs(1));
                                     }
-                                    pnputil_toggle(&dev.instance_id, false);
+                                    if !aborted_for_ac_or_display {
+                                        pnputil_toggle(&dev.instance_id, false);
+                                    }
                                 }
                             }
                         }

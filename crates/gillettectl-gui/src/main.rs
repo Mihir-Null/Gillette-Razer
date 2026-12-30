@@ -747,6 +747,8 @@ impl GilletteCtlApp {
                         "UMD Lock",
                         if st.umd_block_active {
                             "Active"
+                        } else if st.umd_block_wanted {
+                            "Armed (5s D3)"
                         } else if st.umd_block_helper_connected {
                             "Standby"
                         } else {

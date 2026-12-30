@@ -229,6 +229,55 @@ fn handle_request(
     }
 }
 
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+        };
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+
+        let name: Vec<u16> = "Local\\GilletteCtlDaemonSingleInstance\0"
+            .encode_utf16()
+            .collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+            let err = GetLastError();
+            if h.is_null() {
+                if err == ERROR_ACCESS_DENIED {
+                    return None;
+                }
+                return Some(SingleInstanceGuard { handle: h });
+            }
+            if err == ERROR_ALREADY_EXISTS {
+                windows_sys::Win32::Foundation::CloseHandle(h);
+                return None;
+            }
+            Some(SingleInstanceGuard { handle: h })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Some(SingleInstanceGuard {})
+    }
+}
+
+struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -236,6 +285,11 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
+
+    let Some(_instance_guard) = acquire_single_instance() else {
+        warn!("Another gillettectl-daemon.exe instance is already running in this session; exiting cleanly.");
+        return Ok(());
+    };
 
     let cfg = GilletteCtlConfig::load_or_create()?;
     let port = cfg.ipc_port;

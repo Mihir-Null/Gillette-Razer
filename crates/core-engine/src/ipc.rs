@@ -31,6 +31,8 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub umd_block_helper_connected: bool,
     #[serde(default)]
+    pub umd_block_wanted: bool,
+    #[serde(default)]
     pub umd_block_active: bool,
     #[serde(default)]
     pub external_display_on_nvidia: bool,

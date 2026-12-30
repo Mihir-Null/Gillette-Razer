@@ -147,15 +147,28 @@ pub fn query_display_topology() -> DisplayTopology {
     }
 }
 
-/// Reads NVIDIA (`VendorId == 0x10DE`) DirectX `AdapterLuid` values from `HKLM\SOFTWARE\Microsoft\DirectX`.
+/// Reads NVIDIA (`VendorId == 0x10DE`) DirectX `AdapterLuid` values from `HKLM\SOFTWARE\Microsoft\DirectX`,
+/// cached for 60 s to avoid re-enumerating the registry on every 5 s topology poll on battery.
 #[cfg(windows)]
 fn read_nvidia_adapter_luids() -> Vec<i64> {
     use std::ptr;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
         KEY_READ, REG_DWORD, REG_QWORD,
     };
+
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<i64>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return cached.clone();
+            }
+        }
+    }
 
     let mut luids = Vec::new();
     let root_path: Vec<u16> = "SOFTWARE\\Microsoft\\DirectX\0".encode_utf16().collect();
@@ -226,6 +239,9 @@ fn read_nvidia_adapter_luids() -> Vec<i64> {
             }
         }
         RegCloseKey(root_key);
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), luids.clone()));
     }
     luids
 }

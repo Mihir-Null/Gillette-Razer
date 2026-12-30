@@ -294,7 +294,7 @@ impl BladeController {
     /// Main periodic control tick (runs every `poll_interval_ms`).
     pub fn tick(&mut self) -> DaemonStatus {
         let tel = self.telemetry.poll();
-        let procs = self.telemetry.running_process_names();
+        let procs = self.telemetry.cached_process_names().to_vec();
         let mut conflicts = detect_conflicts(&procs);
 
         // Periodically refresh zero-wake display topology (every 5s) to detect external NVIDIA monitors
@@ -447,7 +447,8 @@ impl BladeController {
             hard_disable_dgpu: self.config.mobile.hard_disable_dgpu,
             umd_block_enabled: self.config.mobile.enable_umd_block,
             umd_block_helper_connected: self.umd_block.is_some(),
-            umd_block_active: self.umd_block.as_ref().is_some_and(|c| c.is_wanting()),
+            umd_block_wanted: self.umd_block.as_ref().is_some_and(|c| c.is_wanting()),
+            umd_block_active: self.umd_block.as_ref().is_some_and(|c| c.is_holding()),
             external_display_on_nvidia: self.external_display_on_nvidia,
             recent_wakes: self.wake_tracker.recent_wakes(),
             wake_suspects: self.wake_tracker.top_suspects(5),

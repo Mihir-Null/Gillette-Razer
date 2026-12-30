@@ -65,28 +65,54 @@ pub fn apply_windows_power_profile(settings: PowerProfileSettings) -> Result<()>
 
         unsafe {
             // AC always keeps aggressive boost & max Wi-Fi performance
-            let _ = PowerWriteACValueIndex(std::ptr::null_mut(), &balanced, &sub_proc, &boost, 2);
-            let _ = PowerWriteACValueIndex(std::ptr::null_mut(), &balanced, &sub_wifi, &wifi_save, 0);
+            let log_rc = |label: &str, rc: u32| {
+                if rc != 0 {
+                    warn!("{} failed with Win32 status {}", label, rc);
+                }
+            };
+            log_rc(
+                "PowerWriteACValueIndex(PERFBOOSTMODE)",
+                PowerWriteACValueIndex(std::ptr::null_mut(), &balanced, &sub_proc, &boost, 2),
+            );
+            log_rc(
+                "PowerWriteACValueIndex(WIFI_POWER_SAVING)",
+                PowerWriteACValueIndex(std::ptr::null_mut(), &balanced, &sub_wifi, &wifi_save, 0),
+            );
 
             // DC boost policy
             let dc_boost = if settings.disable_cpu_boost_on_dc { 0 } else { 2 };
-            let _ = PowerWriteDCValueIndex(std::ptr::null_mut(), &balanced, &sub_proc, &boost, dc_boost);
+            log_rc(
+                "PowerWriteDCValueIndex(PERFBOOSTMODE)",
+                PowerWriteDCValueIndex(std::ptr::null_mut(), &balanced, &sub_proc, &boost, dc_boost),
+            );
 
             // Heterogeneous Intel 13th-gen HX P-core (EPP) + E-core (EPP2) preference on DC
             let epp_val = settings.dc_epp_percent.min(100) as u32;
-            let _ = PowerWriteDCValueIndex(std::ptr::null_mut(), &balanced, &sub_proc, &epp, epp_val);
+            log_rc(
+                "PowerWriteDCValueIndex(PERFEPP)",
+                PowerWriteDCValueIndex(std::ptr::null_mut(), &balanced, &sub_proc, &epp, epp_val),
+            );
             let mut probe = 0u32;
             if PowerReadDCValueIndex(std::ptr::null_mut(), &balanced, &sub_proc, &epp2, &mut probe) == 0 {
-                let _ = PowerWriteDCValueIndex(std::ptr::null_mut(), &balanced, &sub_proc, &epp2, epp_val);
+                log_rc(
+                    "PowerWriteDCValueIndex(PERFEPP1/EPP2)",
+                    PowerWriteDCValueIndex(std::ptr::null_mut(), &balanced, &sub_proc, &epp2, epp_val),
+                );
             }
 
             // Windows Energy Saver threshold on DC
             let es_val = if settings.force_energy_saver_on_dc { 100 } else { 20 };
-            let _ = PowerWriteDCValueIndex(std::ptr::null_mut(), &balanced, &sub_es, &es_at, es_val);
+            log_rc(
+                "PowerWriteDCValueIndex(ESBATTTHRESHOLD)",
+                PowerWriteDCValueIndex(std::ptr::null_mut(), &balanced, &sub_es, &es_at, es_val),
+            );
 
             // Wi-Fi adapter power saving on DC
             let wifi_val = if settings.wifi_max_power_saving_on_dc { 3 } else { 0 };
-            let _ = PowerWriteDCValueIndex(std::ptr::null_mut(), &balanced, &sub_wifi, &wifi_save, wifi_val);
+            log_rc(
+                "PowerWriteDCValueIndex(WIFI_POWER_SAVING)",
+                PowerWriteDCValueIndex(std::ptr::null_mut(), &balanced, &sub_wifi, &wifi_save, wifi_val),
+            );
 
             // Activate Balanced so Windows picks up all updated DC/AC indices immediately
             let rc = PowerSetActiveScheme(std::ptr::null_mut(), &balanced);

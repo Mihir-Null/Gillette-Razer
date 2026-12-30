@@ -142,9 +142,10 @@ fn main() -> Result<()> {
                             st.telemetry.cpu_usage_pct, st.telemetry.cpu_temp_c, gpu_line, batt_line
                         );
                         println!(
-                            "Guards: UMD-Lock={} (helper={}, active={}) | ExtDisplayOnNVIDIA={}",
+                            "Guards: UMD-Lock={} (helper={}, wanted={}, holding={}) | ExtDisplayOnNVIDIA={}",
                             st.umd_block_enabled,
                             st.umd_block_helper_connected,
+                            st.umd_block_wanted,
                             st.umd_block_active,
                             st.external_display_on_nvidia
                         );

@@ -57,7 +57,7 @@ if (-not $SkipCargoBuild) {
     }
 }
 
-foreach ($exe in @("gillettectl-daemon.exe", "gillettectl-gui.exe", "gillettectl.exe")) {
+foreach ($exe in @("gillettectl-daemon.exe", "gillettectl-gui.exe", "gillettectl.exe", "gillettectl-helper.exe")) {
     $p = Join-Path $BinDir $exe
     if (-not (Test-Path $p)) {
         throw "Missing release binary: $p"
