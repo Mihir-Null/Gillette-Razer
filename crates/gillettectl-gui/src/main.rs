@@ -10,6 +10,7 @@ use razer_hid::blade18::KeyboardEffect;
 use razer_hid::cooling_pad::PadRgbEffect;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+use win_platform::dgpu::{is_protected_system_gpu_process, open_windows_graphics_settings};
 
 // Modern Obsidian / Razer Emerald palette
 const BG_CANVAS: Color32 = Color32::from_rgb(14, 16, 19);
@@ -70,6 +71,7 @@ struct GilletteCtlApp {
 
 impl GilletteCtlApp {
     fn new() -> Self {
+        let start_wake_inspector = std::env::args().any(|a| a == "--wake-inspector");
         let config = GilletteCtlConfig::load_or_create().unwrap_or_default();
         let port = config.ipc_port;
         let kb_brightness_slider = config.work.keyboard_brightness;
@@ -91,7 +93,7 @@ impl GilletteCtlApp {
             logo_toggle,
             new_game_input: String::new(),
             new_blocklist_input: String::new(),
-            show_all_gpu_procs: false,
+            show_all_gpu_procs: start_wake_inspector,
             toast: None,
             theme_applied: false,
             brand_tex: None,
@@ -937,25 +939,13 @@ impl GilletteCtlApp {
             });
         }
 
-        // Collapsible / Pill-Chip RTX 4090 Wake Inspector
+        // Collapsible / Actionable RTX 4090 Wake Inspector
         if !st.telemetry.gpu.active_processes.is_empty() {
             ui.add_space(12.0);
-            card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
+            let stale_count = st.stale_gpu_procs.len();
+            let border = if stale_count > 0 { ACCENT_AMBER } else { BORDER_SUBTLE };
+            card_frame(BG_CARD, border).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    section_title(
-                        ui,
-                        &format!("RTX 4090 Wake Inspector ({})", st.telemetry.gpu.active_processes.len()),
-                        "Processes holding a context on the dGPU (note: LeopardWM is NOT holding it)",
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let lbl = if self.show_all_gpu_procs { "Compact" } else { "Show All" };
-                        if ui.button(lbl).clicked() {
-                            self.show_all_gpu_procs = !self.show_all_gpu_procs;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
                 let blocklist_lower: Vec<String> = self
                     .config
                     .mobile
@@ -964,31 +954,149 @@ impl GilletteCtlApp {
                     .map(|s| s.to_ascii_lowercase())
                     .collect();
 
-                ui.horizontal_wrapped(|ui| {
-                    let procs = &st.telemetry.gpu.active_processes;
-                    let limit = if self.show_all_gpu_procs { procs.len() } else { 12 };
-                    for p in procs.iter().take(limit) {
-                        let lower = p.to_ascii_lowercase();
-                        let is_blocked = blocklist_lower.contains(&lower);
-                        let is_self = lower == "gillettectl-gui.exe";
-                        let (fg, bg) = if is_blocked {
-                            (ACCENT_AMBER, Color32::from_rgb(46, 34, 16))
-                        } else if is_self {
-                            (ACCENT_CYAN, Color32::from_rgb(18, 34, 44))
-                        } else {
-                            (TEXT_MUTED, BG_CARD_ALT)
-                        };
-                        pill_badge(ui, p, fg, bg);
+                let mut user_procs: Vec<String> = Vec::new();
+                let mut sys_procs: Vec<String> = Vec::new();
+                for p in &st.telemetry.gpu.active_processes {
+                    if is_protected_system_gpu_process(p) {
+                        sys_procs.push(p.clone());
+                    } else {
+                        user_procs.push(p.clone());
                     }
-                    if !self.show_all_gpu_procs && procs.len() > limit {
-                        pill_badge(
-                            ui,
-                            &format!("+{} more", procs.len() - limit),
-                            TEXT_DIM,
-                            BG_CARD_ALT,
-                        );
-                    }
+                }
+
+                let mut pending_close: Vec<String> = Vec::new();
+                let mut pending_block: Option<String> = None;
+
+                ui.horizontal(|ui| {
+                    let sub = if stale_count > 0 {
+                        format!(
+                            "{} user app(s) keeping RTX 4090 awake on battery (~{:.1} W draw) — WM_CLOSE prompts to save unsaved work",
+                            stale_count, st.telemetry.battery.rate_w
+                        )
+                    } else {
+                        "Processes holding a context on the dGPU (pin persistent apps to Intel UHD in Graphics Settings)".to_string()
+                    };
+                    section_title(
+                        ui,
+                        &format!("RTX 4090 Wake Inspector ({})", st.telemetry.gpu.active_processes.len()),
+                        &sub,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let lbl = if self.show_all_gpu_procs { "Compact" } else { "Show All" };
+                        if ui.button(lbl).clicked() {
+                            self.show_all_gpu_procs = !self.show_all_gpu_procs;
+                        }
+                        if ui.button("Graphics Settings").clicked() {
+                            open_windows_graphics_settings();
+                        }
+                        if !user_procs.is_empty() && !st.telemetry.ac_online && !st.external_display_on_nvidia {
+                            if ui
+                                .button(
+                                    RichText::new(format!("Close {} User Apps (WM_CLOSE)", user_procs.len()))
+                                        .color(ACCENT_AMBER),
+                                )
+                                .clicked()
+                            {
+                                pending_close = user_procs.clone();
+                            }
+                        }
+                    });
                 });
+
+                if !user_procs.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("User Apps ({}) — safe graceful close:", user_procs.len()))
+                            .size(11.0)
+                            .strong()
+                            .color(if stale_count > 0 { ACCENT_AMBER } else { TEXT_MUTED }),
+                    );
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let limit = if self.show_all_gpu_procs { user_procs.len() } else { 10 };
+                        for p in user_procs.iter().take(limit) {
+                            let lower = p.to_ascii_lowercase();
+                            let is_blocked = blocklist_lower.contains(&lower);
+                            egui::Frame::none()
+                                .fill(if is_blocked { Color32::from_rgb(46, 34, 16) } else { BG_CARD_ALT })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if is_blocked { ACCENT_AMBER } else { BORDER_SUBTLE },
+                                ))
+                                .rounding(Rounding::same(12.0))
+                                .inner_margin(Margin::symmetric(8.0, 3.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(RichText::new(p).size(11.5).color(TEXT_PRIMARY));
+                                        if ui.small_button("Close").on_hover_text("Send WM_CLOSE (prompts to save)").clicked() {
+                                            pending_close.push(p.clone());
+                                        }
+                                        if !is_blocked
+                                            && ui.small_button("+Block").on_hover_text("Auto-close when entering Mobile mode").clicked()
+                                        {
+                                            pending_block = Some(p.clone());
+                                        }
+                                    });
+                                });
+                        }
+                        if !self.show_all_gpu_procs && user_procs.len() > limit {
+                            pill_badge(
+                                ui,
+                                &format!("+{} more", user_procs.len() - limit),
+                                TEXT_DIM,
+                                BG_CARD_ALT,
+                            );
+                        }
+                    });
+                }
+
+                if !sys_procs.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("Windows Shell / System ({}) — protected:", sys_procs.len()))
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                    );
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let limit = if self.show_all_gpu_procs { sys_procs.len() } else { 8 };
+                        for p in sys_procs.iter().take(limit) {
+                            let is_self = p.eq_ignore_ascii_case("gillettectl-gui.exe");
+                            let (fg, bg) = if is_self {
+                                (ACCENT_CYAN, Color32::from_rgb(18, 34, 44))
+                            } else {
+                                (TEXT_DIM, BG_CARD_ALT)
+                            };
+                            pill_badge(ui, p, fg, bg);
+                        }
+                        if !self.show_all_gpu_procs && sys_procs.len() > limit {
+                            pill_badge(
+                                ui,
+                                &format!("+{} more", sys_procs.len() - limit),
+                                TEXT_DIM,
+                                BG_CARD_ALT,
+                            );
+                        }
+                    });
+                }
+
+                if !pending_close.is_empty() {
+                    self.send(IpcRequest::CloseGpuProcesses { names: pending_close });
+                }
+                if let Some(proc_name) = pending_block {
+                    if !self
+                        .config
+                        .mobile
+                        .soft_dgpu_blocklist
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&proc_name))
+                    {
+                        self.config.mobile.soft_dgpu_blocklist.push(proc_name.clone());
+                        self.send(IpcRequest::UpdateConfig(Box::new(self.config.clone())));
+                        self.set_toast(format!("Added {} to Mobile blocklist", proc_name), ACCENT);
+                    }
+                }
             });
         }
     }

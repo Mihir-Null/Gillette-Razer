@@ -299,3 +299,158 @@ pub fn set_dgpu_pcie_enabled(enable: bool) -> Result<bool> {
         Ok(true)
     }
 }
+
+/// Returns true for Windows compositor/shell/OS processes and GilletteCtl binaries that
+/// should never be offered for closing in the Wake Inspector.
+pub fn is_protected_system_gpu_process(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "system"
+            | "idle"
+            | "registry"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "svchost.exe"
+            | "dwm.exe"
+            | "explorer.exe"
+            | "shellhost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "textinputhost.exe"
+            | "tabtip.exe"
+            | "lockapp.exe"
+            | "applicationframehost.exe"
+            | "systemsettings.exe"
+            | "widgetboard.exe"
+            | "crossdeviceresume.exe"
+            | "fontdrvhost.exe"
+            | "msedgewebview2.exe"
+            | "intelgraphicssoftware.exe"
+            | "gillettectl-daemon.exe"
+            | "gillettectl-gui.exe"
+            | "gillettectl-helper.exe"
+            | "gillettectl.exe"
+    )
+}
+
+/// Gracefully requests matching non-protected processes to close via `WM_CLOSE` ONLY
+/// (never force-terminates, so unsaved work triggers normal Save prompts).
+pub fn request_graceful_close_processes(names: &[String]) -> Vec<String> {
+    let mut signaled = Vec::new();
+    #[cfg(windows)]
+    {
+        let targets: std::collections::HashSet<String> = names
+            .iter()
+            .filter(|n| !is_protected_system_gpu_process(n))
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        if targets.is_empty() {
+            return signaled;
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        for pid in enumerate_pids() {
+            if let Some(path) = query_process_image_path(pid) {
+                if let Some(file_name) = std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                {
+                    let lower = file_name.to_ascii_lowercase();
+                    if targets.contains(&lower) && post_wm_close_to_pid(pid) {
+                        info!("Sent WM_CLOSE to stale GPU process: {} (pid={})", file_name, pid);
+                        if seen.insert(lower) {
+                            signaled.push(file_name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for n in names {
+            if !is_protected_system_gpu_process(n) {
+                signaled.push(n.clone());
+            }
+        }
+    }
+    signaled
+}
+
+/// Escapes XML special characters for Windows toast notification payloads.
+pub fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Fires a one-shot native Windows toast notification (detached, `CREATE_NO_WINDOW`).
+/// Only intended for rare state-transition alerts (e.g. once per unplug cycle when stale
+/// apps keep the RTX 4090 awake on battery).
+pub fn send_windows_toast(title: &str, body: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        let t = escape_xml(title);
+        let b = escape_xml(body);
+        let ps = format!(
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+             [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
+             $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+             $xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{t}</text><text>{b}</text></binding></visual></toast>'); \
+             $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)"
+        );
+        let _ = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        info!("(non-Windows toast) {} — {}", title, body);
+    }
+}
+
+/// Opens Windows Settings -> System -> Display -> Graphics so users can pin persistent
+/// apps to Power saving (Intel UHD) to prevent stale RTX 4090 contexts.
+pub fn open_windows_graphics_settings() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        let _ = Command::new("explorer.exe")
+            .arg("ms-settings:display-advancedgraphics")
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protects_shell_and_gillette_processes() {
+        assert!(is_protected_system_gpu_process("dwm.exe"));
+        assert!(is_protected_system_gpu_process("Explorer.EXE"));
+        assert!(is_protected_system_gpu_process("gillettectl-gui.exe"));
+        assert!(!is_protected_system_gpu_process("chrome.exe"));
+        assert!(!is_protected_system_gpu_process("Beeper.exe"));
+    }
+
+    #[test]
+    fn escapes_xml_payloads() {
+        assert_eq!(escape_xml("A & <B> \"C\""), "A &amp; &lt;B&gt; &quot;C&quot;");
+    }
+}

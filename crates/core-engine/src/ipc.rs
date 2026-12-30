@@ -40,6 +40,8 @@ pub struct DaemonStatus {
     pub recent_wakes: Vec<WakeEvent>,
     #[serde(default)]
     pub wake_suspects: Vec<WakeSuspect>,
+    #[serde(default)]
+    pub stale_gpu_procs: Vec<String>,
     pub telemetry: SystemTelemetry,
     pub conflicts: Vec<ConflictWarning>,
     pub last_event: String,
@@ -65,6 +67,9 @@ pub enum IpcRequest {
     },
     SetUmdBlock(bool),
     SetHardDisableDgpu(bool),
+    CloseGpuProcesses {
+        names: Vec<String>,
+    },
     SetLighting {
         kb_brightness: u8,
         kb_effect: KeyboardEffect,

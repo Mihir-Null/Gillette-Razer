@@ -77,17 +77,21 @@ fn load_tray_icon(bytes: &[u8]) -> Result<Icon> {
     Ok(Icon::from_rgba(img.into_raw(), w, h)?)
 }
 
-fn launch_gui() {
+fn launch_gui_with_args(args: &[&str]) {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let gui = dir.join("gillettectl-gui.exe");
             if gui.exists() {
-                let _ = Command::new(gui).spawn();
+                let _ = Command::new(gui).args(args).spawn();
                 return;
             }
         }
     }
-    let _ = Command::new("gillettectl-gui.exe").spawn();
+    let _ = Command::new("gillettectl-gui.exe").args(args).spawn();
+}
+
+fn launch_gui() {
+    launch_gui_with_args(&[]);
 }
 
 #[cfg(windows)]
@@ -199,6 +203,15 @@ fn handle_request(
             let _ = ctrl.config.save();
             *latest_status = ctrl.tick();
             IpcResponse::Status(Box::new(latest_status.clone()))
+        }
+        IpcRequest::CloseGpuProcesses { names } => {
+            let signaled = ctrl.close_gpu_processes(&names);
+            *latest_status = ctrl.tick();
+            IpcResponse::Ok(if signaled.is_empty() {
+                "No closeable user apps matched".into()
+            } else {
+                format!("Sent WM_CLOSE to: {}", signaled.join(", "))
+            })
         }
         IpcRequest::SetLighting {
             kb_brightness,
@@ -327,6 +340,7 @@ fn main() -> Result<()> {
     // Build native Windows system tray menu & icon on main thread
     let menu = Menu::new();
     let mi_open = MenuItem::new("Open GilletteCtl", true, None);
+    let mi_stale_gpu = MenuItem::new("⚠ Apps keeping RTX 4090 awake...", true, None);
     let mi_mobile = MenuItem::new("Mobile (Battery / Quiet)", true, None);
     let mi_work = MenuItem::new("Work (Balanced / 240 Hz)", true, None);
     let mi_gaming = MenuItem::new("Gaming (HyperBoost / 175 W)", true, None);
@@ -347,7 +361,7 @@ fn main() -> Result<()> {
 
     let tray = if let Some(init_icon) = mode_icon(initial_mode) {
         match TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu.clone()))
             .with_tooltip(format_tooltip(&initial_status))
             .with_icon(init_icon)
             .build()
@@ -467,6 +481,7 @@ fn main() -> Result<()> {
     let mut last_mode = initial_mode;
     let mut last_auto = initial_auto;
     let mut last_tooltip = format_tooltip(&initial_status);
+    let mut last_stale_count: usize = 0;
 
     // Main thread Win32 message & tray event loop
     while running.load(Ordering::SeqCst) {
@@ -499,6 +514,8 @@ fn main() -> Result<()> {
         while let Ok(ev) = menu_rx.try_recv() {
             if ev.id == mi_open.id() {
                 launch_gui();
+            } else if ev.id == mi_stale_gpu.id() {
+                launch_gui_with_args(&["--wake-inspector"]);
             } else if ev.id == mi_mobile.id() {
                 let st_clone = Arc::clone(&state);
                 std::thread::spawn(move || {
@@ -584,6 +601,23 @@ fn main() -> Result<()> {
                 if tip != last_tooltip {
                     last_tooltip = tip;
                     let _ = t.set_tooltip(Some(last_tooltip.clone()));
+                }
+                let stale_count = st.stale_gpu_procs.len();
+                if stale_count != last_stale_count {
+                    if stale_count > 0 {
+                        let label = format!(
+                            "⚠ {} app{} keeping RTX 4090 awake (Wake Inspector)",
+                            stale_count,
+                            if stale_count == 1 { "" } else { "s" }
+                        );
+                        mi_stale_gpu.set_text(label);
+                        if last_stale_count == 0 {
+                            let _ = menu.insert(&mi_stale_gpu, 1);
+                        }
+                    } else if last_stale_count > 0 {
+                        let _ = menu.remove(&mi_stale_gpu);
+                    }
+                    last_stale_count = stale_count;
                 }
             }
         }

@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use telemetry::system::TelemetryCollector;
 use tracing::{error, info, warn};
 use win_platform::conflicts::detect_conflicts;
-use win_platform::dgpu::{relaunch_dgpu_wakers, set_dgpu_pcie_enabled, stop_dgpu_wakers};
+use win_platform::dgpu::{
+    is_protected_system_gpu_process, relaunch_dgpu_wakers, request_graceful_close_processes,
+    send_windows_toast, set_dgpu_pcie_enabled, stop_dgpu_wakers,
+};
 use win_platform::display::{query_display_topology, set_internal_panel_refresh_hz};
 use win_platform::power::{apply_windows_power_profile, PowerProfileSettings};
 use win_platform::umd_block::UmdBlockClient;
@@ -41,6 +44,8 @@ pub struct BladeController {
     external_display_on_nvidia: bool,
     last_topology_check: Option<Instant>,
     wake_tracker: WakeTracker,
+    mobile_entered_at: Option<Instant>,
+    mobile_stale_notified: bool,
 }
 
 impl BladeController {
@@ -72,6 +77,8 @@ impl BladeController {
             external_display_on_nvidia: topo.any_display_on_nvidia,
             last_topology_check: Some(Instant::now()),
             wake_tracker: WakeTracker::new(),
+            mobile_entered_at: None,
+            mobile_stale_notified: false,
         }
     }
 
@@ -84,11 +91,16 @@ impl BladeController {
         self.pad_manual_override = None;
         self.blade_manual_override = None;
 
-        // Release UMD lock immediately when leaving Mobile mode
+        // Release UMD lock & reset stale-GPU notification state when leaving Mobile mode
         if mode != AppMode::Mobile {
+            self.mobile_entered_at = None;
+            self.mobile_stale_notified = false;
             if let Some(client) = &mut self.umd_block {
                 client.set_want(false);
             }
+        } else if self.mobile_entered_at.is_none() {
+            self.mobile_entered_at = Some(Instant::now());
+            self.mobile_stale_notified = false;
         }
 
         // Re-enable RTX 4090 PCIe device if leaving Legacy Mobile Hard-Off
@@ -291,6 +303,15 @@ impl BladeController {
         }
     }
 
+    /// Gracefully sends `WM_CLOSE` to non-protected apps holding stale RTX 4090 contexts.
+    pub fn close_gpu_processes(&mut self, names: &[String]) -> Vec<String> {
+        let signaled = request_graceful_close_processes(names);
+        if !signaled.is_empty() {
+            self.last_event = format!("Requested close (WM_CLOSE) for {:?}", signaled);
+        }
+        signaled
+    }
+
     /// Main periodic control tick (runs every `poll_interval_ms`).
     pub fn tick(&mut self) -> DaemonStatus {
         let tel = self.telemetry.poll();
@@ -333,6 +354,66 @@ impl BladeController {
             info!(
                 "Battery dGPU wake detected (gpu_procs={:?}, new_procs={:?})",
                 wake_ev.active_gpu_procs, wake_ev.newly_seen_procs
+            );
+        }
+
+        // Identify non-protected user apps holding stale RTX 4090 contexts on battery
+        let stale_gpu_procs: Vec<String> =
+            if !tel.ac_online && !self.external_display_on_nvidia && !tel.gpu.sleeping_d3 {
+                tel.gpu
+                    .active_processes
+                    .iter()
+                    .filter(|p| !is_protected_system_gpu_process(p))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        // Reset toast latch when returning to AC or once the GPU successfully reaches D3
+        if tel.ac_online || tel.gpu.sleeping_d3 {
+            self.mobile_stale_notified = false;
+        }
+
+        // Surface a one-shot Windows toast 10 s after entering Mobile on battery if stale apps
+        // are still holding the RTX 4090 awake (no external NVIDIA monitor attached).
+        if self.config.active_mode == AppMode::Mobile
+            && !tel.ac_online
+            && !self.external_display_on_nvidia
+            && !stale_gpu_procs.is_empty()
+            && !self.mobile_stale_notified
+            && self
+                .mobile_entered_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
+        {
+            self.mobile_stale_notified = true;
+            let preview: Vec<&str> = stale_gpu_procs.iter().take(4).map(|s| s.as_str()).collect();
+            let extra = stale_gpu_procs.len().saturating_sub(preview.len());
+            let list_str = if extra > 0 {
+                format!("{} (+{} more)", preview.join(", "), extra)
+            } else {
+                preview.join(", ")
+            };
+            let draw_str = if tel.battery.available && tel.battery.discharging {
+                format!(" ({:.1} W drain)", tel.battery.rate_w)
+            } else {
+                String::new()
+            };
+            send_windows_toast(
+                &format!(
+                    "{} apps keeping RTX 4090 awake{}",
+                    stale_gpu_procs.len(),
+                    draw_str
+                ),
+                &format!(
+                    "Save & close or restart on battery: {}. Right-click tray -> Wake Inspector.",
+                    list_str
+                ),
+            );
+            info!(
+                "Notified user of {} stale GPU process(es): {:?}",
+                stale_gpu_procs.len(),
+                stale_gpu_procs
             );
         }
 
@@ -452,6 +533,7 @@ impl BladeController {
             external_display_on_nvidia: self.external_display_on_nvidia,
             recent_wakes: self.wake_tracker.recent_wakes(),
             wake_suspects: self.wake_tracker.top_suspects(5),
+            stale_gpu_procs,
             telemetry: tel,
             conflicts,
             last_event: self.last_event.clone(),

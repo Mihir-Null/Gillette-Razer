@@ -121,10 +121,17 @@ fn main() -> Result<()> {
                                 .est_runtime_mins
                                 .map(|m| format!(" ~{}h{}m", m / 60, m % 60))
                                 .unwrap_or_default();
+                            let rate_str = if st.telemetry.battery.discharging {
+                                format!("-{:.1}W", st.telemetry.battery.rate_w.abs())
+                            } else if st.telemetry.battery.charging {
+                                format!("+{:.1}W chg", st.telemetry.battery.rate_w.abs())
+                            } else {
+                                format!("{:.1}W", st.telemetry.battery.rate_w)
+                            };
                             format!(
-                                "Batt: {}% ({:.1}W, {:.1}Wh, health {:.0}%, {} cyc{}) AC={}",
+                                "Batt: {}% ({}, {:.1}Wh, health {:.0}%, {} cyc{}) AC={}",
                                 st.telemetry.battery_pct,
-                                st.telemetry.battery.rate_w,
+                                rate_str,
                                 st.telemetry.battery.remaining_wh,
                                 st.telemetry.battery.health_pct,
                                 st.telemetry.battery.cycle_count,
@@ -149,6 +156,13 @@ fn main() -> Result<()> {
                             st.umd_block_active,
                             st.external_display_on_nvidia
                         );
+                        if !st.stale_gpu_procs.is_empty() {
+                            println!(
+                                "[WARN] {} user app(s) keeping RTX 4090 awake on battery: {}",
+                                st.stale_gpu_procs.len(),
+                                st.stale_gpu_procs.join(", ")
+                            );
+                        }
                         if !st.wake_suspects.is_empty() {
                             print!("Top Battery dGPU Wake Suspects: ");
                             for (i, s) in st.wake_suspects.iter().enumerate() {
