@@ -2,8 +2,8 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
-    Name="Gillette-Razer"
-    Manufacturer="Gillette-Razer Contributors"
+    Name="GilletteCtl"
+    Manufacturer="GilletteCtl Contributors"
     Version="$(var.ProductVersion)"
     Language="1033"
     Codepage="1252"
@@ -14,8 +14,8 @@
 
     <SummaryInformation
       Keywords="Installer"
-      Description="Gillette-Razer thermal, fan, power, and RGB controller for Razer Blade 18 + Cooling Pad"
-      Manufacturer="Gillette-Razer Contributors"
+      Description="GilletteCtl thermal, fan, zero-wake power, and RGB controller for Razer Blade 18 + Cooling Pad"
+      Manufacturer="GilletteCtl Contributors"
       Codepage="1252" />
 
     <MajorUpgrade
@@ -25,25 +25,26 @@
 
     <Media Id="1" Cabinet="media1.cab" EmbedCab="yes" CompressionLevel="high" />
 
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Mihir-Null/Gillette-Razer" />
-    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/Mihir-Null/Gillette-Razer/releases" />
-    <Icon Id="GilletteRazerIcon" SourceFile="$(var.RepoRoot)\assets\icons\app.ico" />
-    <Property Id="ARPPRODUCTICON" Value="GilletteRazerIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Mihir-Null/GilletteCtl" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/Mihir-Null/GilletteCtl/releases" />
+    <Icon Id="GilletteCtlIcon" SourceFile="$(var.RepoRoot)\assets\icons\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="GilletteCtlIcon" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="APPLICATIONFOLDER" Name="Gillette-Razer">
+      <Directory Id="APPLICATIONFOLDER" Name="GilletteCtl">
         <Directory Id="CONFIGSFOLDER" Name="configs" />
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
-      <Directory Id="ApplicationProgramsFolder" Name="Gillette-Razer" />
+      <Directory Id="ApplicationProgramsFolder" Name="GilletteCtl" />
     </StandardDirectory>
 
     <DirectoryRef Id="APPLICATIONFOLDER">
       <Component Id="CoreBinaries" Guid="9ED46A12-767E-4945-AA17-D201A2E60240" Bitness="always64">
-        <File Id="GilletteDaemonExe" Source="$(var.BinDir)\gillette-daemon.exe" KeyPath="yes" />
-        <File Id="GilletteGuiExe" Source="$(var.BinDir)\gillette-gui.exe" />
-        <File Id="GilletteCliExe" Source="$(var.BinDir)\gillette-cli.exe" />
+        <File Id="GilletteCtlDaemonExe" Source="$(var.BinDir)\gillettectl-daemon.exe" KeyPath="yes" />
+        <File Id="GilletteCtlGuiExe" Source="$(var.BinDir)\gillettectl-gui.exe" />
+        <File Id="GilletteCtlCliExe" Source="$(var.BinDir)\gillettectl.exe" />
+        <File Id="GilletteCtlHelperExe" Source="$(var.BinDir)\gillettectl-helper.exe" />
         <File Id="LicenseFile" Source="$(var.RepoRoot)\LICENSE" />
       </Component>
 
@@ -58,7 +59,7 @@
           System="yes" />
         <RegistryValue
           Root="HKLM"
-          Key="Software\Gillette-Razer"
+          Key="Software\GilletteCtl"
           Name="PathInstalled"
           Type="integer"
           Value="1"
@@ -69,9 +70,9 @@
         <RegistryValue
           Root="HKLM"
           Key="Software\Microsoft\Windows\CurrentVersion\Run"
-          Name="GilletteRazerDaemon"
+          Name="GilletteCtlDaemon"
           Type="string"
-          Value="&quot;[APPLICATIONFOLDER]gillette-daemon.exe&quot;"
+          Value="&quot;[APPLICATIONFOLDER]gillettectl-daemon.exe&quot;"
           KeyPath="yes" />
       </Component>
     </DirectoryRef>
@@ -85,23 +86,23 @@
     <DirectoryRef Id="ApplicationProgramsFolder">
       <Component Id="StartMenuShortcut" Guid="*">
         <Shortcut
-          Id="GilletteGuiShortcut"
-          Name="Gillette-Razer"
-          Description="Launch Gillette-Razer control panel"
-          Target="[APPLICATIONFOLDER]gillette-gui.exe"
+          Id="GilletteCtlGuiShortcut"
+          Name="GilletteCtl"
+          Description="Launch GilletteCtl control panel"
+          Target="[APPLICATIONFOLDER]gillettectl-gui.exe"
           WorkingDirectory="APPLICATIONFOLDER"
-          Icon="GilletteRazerIcon" />
+          Icon="GilletteCtlIcon" />
         <Shortcut
-          Id="GilletteDaemonShortcut"
-          Name="Gillette-Razer Daemon"
-          Description="Start Gillette-Razer background hardware daemon"
-          Target="[APPLICATIONFOLDER]gillette-daemon.exe"
+          Id="GilletteCtlDaemonShortcut"
+          Name="GilletteCtl Daemon"
+          Description="Start GilletteCtl background hardware daemon"
+          Target="[APPLICATIONFOLDER]gillettectl-daemon.exe"
           WorkingDirectory="APPLICATIONFOLDER"
-          Icon="GilletteRazerIcon" />
+          Icon="GilletteCtlIcon" />
         <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
         <RegistryValue
           Root="HKCU"
-          Key="Software\Gillette-Razer"
+          Key="Software\GilletteCtl"
           Name="ShortcutsInstalled"
           Type="integer"
           Value="1"
@@ -111,8 +112,8 @@
 
     <Feature
       Id="CoreFeature"
-      Title="Gillette-Razer"
-      Description="Installs gillette-daemon.exe, gillette-gui.exe, gillette-cli.exe, default config, and Start Menu shortcuts."
+      Title="GilletteCtl"
+      Description="Installs gillettectl-daemon.exe, gillettectl-gui.exe, gillettectl.exe, gillettectl-helper.exe, default config, and Start Menu shortcuts."
       Level="1"
       AllowAbsent="no"
       AllowAdvertise="no">
@@ -124,7 +125,7 @@
     <Feature
       Id="PathFeature"
       Title="Add CLI to System PATH"
-      Description="Allows running gillette-cli from any terminal."
+      Description="Allows running gillettectl from any terminal."
       Level="1"
       AllowAdvertise="no">
       <ComponentRef Id="PathEntry" />
@@ -133,7 +134,7 @@
     <Feature
       Id="AutostartFeature"
       Title="Start Daemon at Logon"
-      Description="Launches gillette-daemon.exe automatically when signing in to Windows."
+      Description="Launches gillettectl-daemon.exe automatically when signing in to Windows."
       Level="1"
       AllowAdvertise="no">
       <ComponentRef Id="AutostartRunKey" />

@@ -1,43 +1,68 @@
-# Gillette-Razer
+# GilletteCtl
 
-A unified, bloat-free, strictly user-mode replacement for **Razer Synapse 4**, **`razer-tray`**, and **`FanControl`** engineered specifically for:
-- **Razer Blade 18 (2023)** (`RZ09-0484UEH4`, i9-13950HX, RTX 4090 Laptop 16 GB, USB HID `1532:02A0`)
-- **Razer Laptop Cooling Pad** (`RC21-0230`, USB HID `1532:0F43`)
+> Unified, zero-driver Rust hardware controller for the **2023 Razer Blade 18 (`RZ09-0484UEH4`)** and **Razer Laptop Cooling Pad (`RC21-0230`)** on Windows 11 with VBS / HVCI / Secure Boot enabled.
 
-Fully compatible with **Windows 11 VBS, HVCI (Memory Integrity), and UEFI Secure Boot**—uses zero unsigned kernel drivers.
+**GilletteCtl v0.2.0** (formerly *Gillette-Razer*) replaces Razer Synapse 4, FanControl, and `razer-tray` with a single user-mode daemon, desktop GUI, CLI, and optional `SYSTEM` helper for zero-wake RTX 4090 RTD3 battery management.
 
-## Architecture
+## Highlights (v0.2.0)
 
-| Crate | Responsibility |
-| :--- | :--- |
-| `razer-hid` | 91-byte Razer HID feature-report transport (`desiredAccess = 0` for `02A0 MI_02`, shared/zero for `0F43 MI_00`), XOR CRC, Blade 18 EC commands, Cooling Pad fan (`500–3200 RPM`) + 18-LED Chroma commands, and mock transport. |
-| `telemetry` | Dynamic `nvml.dll` loader (GPU temp, W, enforced `115 W`/`175 W` limit, P-state, throttle reason bitmasks, active processes, auto-reinit after sleep) + CPU/battery telemetry. |
-| `win-platform` | Windows Power Plan / EPP overlay sync, internal AUO panel `60 Hz`/`240 Hz` switching, Option-C Mobile dGPU manager (soft blocklist + opt-in hard PCIe disable), conflict detector (`RazerAppEngine`, `razer-tray`, `FanControl`, `XTU3SERVICE`). |
-| `core-engine` | 3-mode orchestrator (`Mobile`, `Work`, `Gaming`), coupled dual-fan curve engine with hysteresis & rate-limiting, toggleable auto-switcher, mandatory failsafe watchdog, TOML config, TCP loopback IPC, and atomic YASB `status.json`. |
-| `gillette-daemon` | Single-writer background daemon owning HID handles, IPC server (`127.0.0.1:48490`), system tray, global hotkeys, and sleep/shutdown hooks. |
-| `gillette-gui` | Full OpenBlade-inspired dark desktop GUI (`eframe`/`egui` + `egui_plot`): Dashboard, Live Thermal & Fan Curves, Power & Battery Care, Lighting (RGB), and Automation/Diagnostics. |
-| `gillette-cli` | Scriptable CLI (`status`, `mode`, `auto`, `fan`, `battery-care`, `rgb`, `probe`, `yasb`). |
+- **Zero-Wake RTD3 dGPU Architecture**: Reads Windows PnP `DEVPKEY_Device_PowerData` (`CM_Locate_DevNodeW` + `CM_Get_DevNode_PropertyW`) before touching NVML. When the RTX 4090 is in `D3` sleep, NVML is **never** initialized or polled, eliminating the 1.5 s polling wakes that previously kept the dGPU drawing 20–30 W on battery.
+- **Direct ACPI Battery Telemetry (`IOCTL_BATTERY_*`)**: Reads real-time discharge/charge wattage, remaining Wh, full-charge Wh, design Wh, battery health %, cycle count, and estimated runtime directly via `DeviceIoControl` (filters >250 W post-wake spikes and auto-recovers on tag invalidation).
+- **Direct `powrprof.dll` Power & Intel HX Heterogeneous EPP/EPP2**: Zero `powercfg.exe` spawns. Configures Balanced plan DC CPU Boost (`PERFBOOSTMODE`), both P-core (`EPP`) and E-core (`EPP2`) preferences for the i9-13950HX, Windows Energy Saver (`EnergySaverAt = 100%`), Wi-Fi Max Power Saving, and Modern Standby overlay.
+- **Zero-Wake Display Topology & External NVIDIA Monitor Guard**: Uses `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` + `HKLM\SOFTWARE\Microsoft\DirectX` LUID matching to detect external monitors wired to the RTX 4090 (e.g. `NOPSYSINCSCEPTREZ27`) and automatically release the UMD lock when docked.
+- **Opt-In `SYSTEM` Helper (`gillettectl-helper.exe`)**:
+  - `--block`: Exclusive-locks discovered NVIDIA UMD DLLs (`CreateFileW(..., GENERIC_READ, 0, ...)`) after 5 s in D3 while on battery, forcing background apps to fall back to the Intel iGPU without waking the RTX 4090. Auto-releases on AC, external NVIDIA display, daemon exit, or 20 s sustained awake.
+  - `--hdmi`: Disables `HDAUDIO\FUNC_01&VEN_10DE` on battery (with cold-boot parent PCI HDA controller D3 settle) and restores it on AC or external display.
+- **Native Win32 Suspend/Resume & AC/DC Listener**: Hidden `HWND_MESSAGE` window handles `PBT_APMRESUMEAUTOMATIC` and `GUID_ACDC_POWER_SOURCE` so `on_system_resume()` refreshes the battery handle, re-inits NVML (only if awake), and re-asserts the active mode immediately.
+- **Battery dGPU Wake Attribution**: Logs `D3 -> D0` wakes on battery and ranks recurring wake suspects using exact log-space binomial upper-tail scoring.
+- **Coupled Thermal Curves, Battery Care & Chroma**: Sealed-pad + Blade internal fan hysteresis curves, 50–80% hardware charge cap with one-time 100% top-up, keyboard/logo/18-LED thermal meter RGB, global hotkeys (`Ctrl+Alt+1/2/3`), and YASB `status.json` integration.
 
-## Quick Start (Windows 11 + Rust MSVC)
+## Workspace Layout
+
+| Crate | Binary / Role |
+|---|---|
+| `crates/razer-hid` | Pure-Rust 90-byte Razer HID protocol for Blade 18 (`1532:02A0`, `mi_02`) & Cooling Pad (`1532:0F43`, `mi_00`) |
+| `crates/win-platform` | Zero-wake PnP D-state, `QueryDisplayConfig`, direct `powrprof.dll`, native Win32 process closer, UMD lock, HDMI audio, Suspend/Resume listener |
+| `crates/telemetry` | D3-gated lazy NVML monitor, direct `IOCTL_BATTERY_*` reader, PID-hash-diffed `sysinfo` collector |
+| `crates/core-engine` | `GilletteCtlConfig` (auto-migrates v0.1 config), coupled fan curve controller, `WakeTracker`, loopback JSON-RPC IPC |
+| `crates/gillettectl-daemon` | Unprivileged background tray daemon (`gillettectl-daemon.exe`) |
+| `crates/gillettectl-gui` | Dark `eframe`/`egui` control panel (`gillettectl-gui.exe`) |
+| `crates/gillettectl-cli` | Scriptable CLI & read-only hardware probe (`gillettectl.exe`) |
+| `crates/gillettectl-helper` | Opt-in `SYSTEM` scheduled-task helper (`gillettectl-helper.exe --block \| --hdmi \| --hdmi-restore`) |
+
+## Quick Start (Windows 11)
 
 ```powershell
-# 1. Build all binaries (daemon, GUI, CLI)
-cargo build --release
+# 1. Run tests & build all release binaries
+cargo test --workspace
+cargo build --release --workspace
 
-# 2. Run unit tests (mock hardware — safe without touching HID)
-cargo test
+# 2. Read-only hardware & zero-wake diagnostic probe (safe without daemon)
+.\target\release\gillettectl.exe probe
 
-# 3. Stop razer-tray.exe and FanControl before live hardware probing
-Stop-Process -Name razer-tray -ErrorAction SilentlyContinue
+# 3. Install user-mode binaries + logon autostart task (removes legacy GilletteRazerDaemon if present)
+.\scripts\install-autostart.ps1
 
-# 4. Run read-only live HID probe on 02A0 and 0F43
-.\target\release\gillette-cli.exe probe
-
-# 5. Start the background daemon (owns HID + tray + hotkeys + YASB status.json)
-Start-Process .\target\release\gillette-daemon.exe
-
-# 6. Launch the full GUI
-Start-Process .\target\release\gillette-gui.exe
+# 4. (Optional, Elevated PowerShell) Install opt-in SYSTEM helpers for UMD DLL lock & HDMI audio
+.\scripts\install-system-helpers.ps1
 ```
 
-See `AGENT_HANDOFF.md` for the complete step-by-step bring-up, live verification checklist, and deployment playbook for your local agent.
+## CLI Examples
+
+```powershell
+gillettectl status
+gillettectl status --json
+gillettectl mode mobile
+gillettectl mode work
+gillettectl mode gaming
+gillettectl umd-block on
+gillettectl fan pad 1800
+gillettectl battery-care --limit 80
+gillettectl restore-auto
+```
+
+## Paths
+
+- Config: `%APPDATA%\GilletteCtl\config.toml` (auto-migrates from `%APPDATA%\gillette-razer\config.toml` on first launch)
+- YASB Status: `%LOCALAPPDATA%\GilletteCtl\status.json`
+- HDMI State (if helper installed): `%ProgramData%\GilletteCtl\hdmi-state.txt`

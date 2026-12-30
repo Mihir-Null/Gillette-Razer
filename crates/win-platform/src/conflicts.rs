@@ -25,7 +25,7 @@ pub fn detect_conflicts(running_processes: &[String]) -> Vec<ConflictWarning> {
         (
             "razer-tray.exe",
             "HIGH",
-            "razer-tray.exe is running and will fight Gillette-Razer over 1532:02A0 HID commands.",
+            "razer-tray.exe is running and will fight GilletteCtl over 1532:02A0 HID commands.",
         ),
         (
             "fancontrol.exe",

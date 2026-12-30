@@ -1,3 +1,4 @@
+pub mod battery;
 pub mod nvml;
 pub mod system;
 
@@ -15,6 +16,13 @@ pub struct ThrottleFlags {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GpuTelemetry {
     pub available: bool,
+    /// True when Windows PnP `DEVPKEY_Device_PowerData` confirms the dGPU is in RTD3 D3 sleep.
+    /// When true, NVML was intentionally NOT polled so the GPU stays asleep at 0 W.
+    #[serde(default)]
+    pub sleeping_d3: bool,
+    /// Human-readable PnP D-state: "D0 (Awake)", "D3 (Asleep)", or "Unknown".
+    #[serde(default)]
+    pub power_state: String,
     pub name: String,
     pub temp_c: f32,
     pub power_w: f32,
@@ -28,6 +36,24 @@ pub struct GpuTelemetry {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BatteryTelemetry {
+    pub available: bool,
+    /// Positive when discharging (drain in W), negative when charging, 0 when full/idle.
+    pub rate_w: f32,
+    pub discharging: bool,
+    pub charging: bool,
+    pub voltage_v: f32,
+    pub remaining_wh: f32,
+    pub full_charge_wh: f32,
+    pub design_wh: f32,
+    /// Battery health = (full_charge_wh / design_wh) * 100.
+    pub health_pct: f32,
+    pub cycle_count: u32,
+    /// Estimated remaining runtime in minutes while discharging (None when charging/full).
+    pub est_runtime_mins: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SystemTelemetry {
     pub cpu_usage_pct: f32,
     pub cpu_temp_c: f32,
@@ -35,5 +61,7 @@ pub struct SystemTelemetry {
     pub ram_total_gib: f32,
     pub ac_online: bool,
     pub battery_pct: u8,
+    #[serde(default)]
+    pub battery: BatteryTelemetry,
     pub gpu: GpuTelemetry,
 }

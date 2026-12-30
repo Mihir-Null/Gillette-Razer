@@ -1,95 +1,210 @@
-//! Option C Mobile dGPU Manager for RTX 4090 Laptop (`PCI\VEN_10DE&DEV_2757&SUBSYS_30071A58`).
+//! Mobile dGPU Waker Manager for RTX 4090 Laptop (`PCI\VEN_10DE&DEV_2757&SUBSYS_30071A58`).
 //!
-//! - Soft Layer (default, zero admin needed): Stops configured dGPU-waking background apps
-//!   (such as `wallpaper64.exe` which pins the 4090 in P4 / 32W) on entering Mobile mode,
-//!   and relaunches Wallpaper Engine when returning to Work/Gaming.
-//! - Hard Layer (opt-in, requires elevated daemon/CLI): Disables/re-enables the RTX 4090
-//!   PCIe device node via `pnputil` for guaranteed 0 W draw on battery.
+//! - Soft Layer (default, zero admin needed): Uses native Win32 APIs (`K32EnumProcesses`,
+//!   `QueryFullProcessImageNameW`, `EnumWindows` + `WM_CLOSE`, and optional Restart Manager /
+//!   `TerminateProcess`) to gracefully close configured dGPU-waking background apps (such as
+//!   `wallpaper64.exe`) on entering Mobile mode, and relaunch them on returning to Work/Gaming.
+//!   Never spawns PowerShell or `tasklist`/`taskkill` subshells.
+//! - Legacy Hard Layer (deprecated, opt-in, requires elevation): Disables/re-enables the RTX 4090
+//!   PCIe device node via `pnputil`. NOTE: Disabling the NVIDIA display node removes the driver's
+//!   RTD3 `_PR3` power management and can *increase* idle draw by 15–25 W on Razer Blades; prefer
+//!   the zero-wake UMD lock (`umd_block`) + soft waker closer instead.
 
 use anyhow::Result;
-use std::process::Command;
-use tracing::{info, warn};
+#[cfg(windows)]
+use tracing::warn;
+use tracing::info;
 
 pub const RTX_4090_HWID_MATCH: &str = r"PCI\VEN_10DE&DEV_2757&SUBSYS_30071A58";
 
+#[derive(Debug, Clone)]
 pub struct StoppedWaker {
     pub name: String,
     pub exe_path: Option<String>,
 }
 
+/// Fast, allocation-light PID enumeration using `K32EnumProcesses`.
+/// Used by `telemetry` to detect process list changes before triggering an expensive
+/// `sysinfo::System::refresh_processes()` sweep.
+#[cfg(windows)]
+pub fn enumerate_pids() -> Vec<u32> {
+    use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
+
+    let mut pids = vec![0u32; 1024];
+    loop {
+        let mut bytes_returned: u32 = 0;
+        let cap_bytes = (pids.len() * std::mem::size_of::<u32>()) as u32;
+        let ok = unsafe { K32EnumProcesses(pids.as_mut_ptr(), cap_bytes, &mut bytes_returned) };
+        if ok == 0 {
+            return Vec::new();
+        }
+        let count = (bytes_returned as usize) / std::mem::size_of::<u32>();
+        if count < pids.len() {
+            pids.truncate(count);
+            return pids;
+        }
+        pids.resize(pids.len() * 2, 0);
+        if pids.len() > 65536 {
+            pids.truncate(count);
+            return pids;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_pids() -> Vec<u32> {
+    Vec::new()
+}
+
+/// Resolve the full executable path of a PID via `QueryFullProcessImageNameW`.
+#[cfg(windows)]
+pub fn query_process_image_path(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok != 0 && len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn post_wm_close_to_pid(target_pid: u32) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+
+    struct Ctx {
+        pid: u32,
+        posted: AtomicBool,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &*(lparam as *const Ctx);
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid == ctx.pid {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            ctx.posted.store(true, Ordering::Relaxed);
+        }
+        1
+    }
+
+    let ctx = Ctx {
+        pid: target_pid,
+        posted: AtomicBool::new(false),
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), &ctx as *const Ctx as LPARAM);
+    }
+    ctx.posted.load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn wait_for_pid_exit(pid: u32, timeout_ms: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return true; // already exited
+        }
+        let res = WaitForSingleObject(handle, timeout_ms);
+        CloseHandle(handle);
+        res == WAIT_OBJECT_0
+    }
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(handle, 0) != 0;
+        CloseHandle(handle);
+        ok
+    }
+}
+
 /// Stop known dGPU-waking background processes so the RTX 4090 enters RTD3 sleep (~0 W).
 /// Captures executable paths beforehand so they can be relaunched on leaving Mobile mode.
+/// Uses native Win32 `WM_CLOSE` first, waiting up to 1.5 s before optional force termination.
 pub fn stop_dgpu_wakers(blocklist: &[String]) -> Vec<StoppedWaker> {
     let mut stopped = Vec::new();
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if blocklist.is_empty() {
+            return stopped;
+        }
 
-        for proc_name in blocklist {
-            let stem = proc_name.strip_suffix(".exe").unwrap_or(proc_name);
-            let exe_path = Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!(
-                        "(Get-Process -Name '{}' -ErrorAction SilentlyContinue | Select-Object -First 1).Path",
-                        stem.replace('\'', "''")
-                    ),
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .ok()
-                .and_then(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    if s.is_empty() { None } else { Some(s) }
-                });
+        let targets: Vec<String> = blocklist.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let pids = enumerate_pids();
 
-            // Try graceful close (WM_CLOSE) first so apps like Wallpaper Engine
-            // don't show an "unclean shutdown" warning on relaunch.
-            let mut stopped_ok = false;
-            if let Ok(o) = Command::new("taskkill")
-                .args(["/IM", proc_name])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
-                if o.status.success() {
-                    stopped_ok = true;
-                    std::thread::sleep(std::time::Duration::from_millis(800));
-                }
-            }
-
-            // Fall back to force kill only if the process didn't exit cleanly.
-            let still_running = Command::new("tasklist")
-                .args(["/FI", &format!("IMAGENAME eq {}", proc_name), "/NH"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .to_ascii_lowercase()
-                        .contains(&proc_name.to_ascii_lowercase())
-                })
-                .unwrap_or(false);
-
-            if still_running {
-                if let Ok(o) = Command::new("taskkill")
-                    .args(["/IM", proc_name, "/F"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
+        // Map matched processes: (pid, lower_name, full_path)
+        let mut matched: Vec<(u32, String, String)> = Vec::new();
+        for pid in pids {
+            if let Some(path) = query_process_image_path(pid) {
+                if let Some(file_name) = std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
                 {
-                    if o.status.success() {
-                        stopped_ok = true;
+                    let lower = file_name.to_ascii_lowercase();
+                    if targets.iter().any(|t| t == &lower) {
+                        matched.push((pid, file_name.to_string(), path));
                     }
                 }
             }
+        }
 
+        // Phase 1: send WM_CLOSE to all matching PIDs simultaneously
+        for (pid, _, _) in &matched {
+            post_wm_close_to_pid(*pid);
+        }
+
+        // Phase 2: wait briefly for clean exit, then fall back to TerminateProcess
+        let mut recorded_names = std::collections::HashSet::new();
+        for (pid, name, path) in matched {
+            let exited_cleanly = wait_for_pid_exit(pid, 1500);
+            let stopped_ok = if exited_cleanly {
+                true
+            } else {
+                terminate_pid(pid)
+            };
             if stopped_ok {
-                info!("Stopped dGPU-waking process for Mobile mode: {}", proc_name);
-                stopped.push(StoppedWaker {
-                    name: proc_name.clone(),
-                    exe_path,
-                });
+                info!(
+                    "Stopped dGPU-waking process for Mobile mode: {} (pid={}, clean={})",
+                    name, pid, exited_cleanly
+                );
+                if recorded_names.insert(name.to_ascii_lowercase()) {
+                    stopped.push(StoppedWaker {
+                        name,
+                        exe_path: Some(path),
+                    });
+                }
             }
         }
     }
@@ -112,7 +227,7 @@ pub fn relaunch_dgpu_wakers(paths: &[String]) -> Vec<String> {
     {
         for path in paths {
             if std::path::Path::new(path).exists() {
-                match Command::new(path).spawn() {
+                match std::process::Command::new(path).spawn() {
                     Ok(_) => {
                         info!("Relaunched process after leaving Mobile mode: {}", path);
                         relaunched.push(path.clone());
@@ -131,25 +246,42 @@ pub fn relaunch_dgpu_wakers(paths: &[String]) -> Vec<String> {
     relaunched
 }
 
-/// Hard-disable or re-enable the RTX 4090 PCIe device (Option C strict toggle, requires elevation).
+/// Legacy hard-disable / re-enable of the RTX 4090 PCIe device (deprecated, requires elevation).
+///
+/// WARNING: Disabling the NVIDIA display device removes the driver's RTD3 `_PR3` management and
+/// has been observed to *increase* idle battery draw by 15–25 W on Razer Blades. Prefer the
+/// opt-in UMD DLL lock (`umd_block`) and soft waker manager instead.
 pub fn set_dgpu_pcie_enabled(enable: bool) -> Result<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let action = if enable { "/enable-device" } else { "/disable-device" };
-        // Query exact instance ID first so we never touch another device
-        let ps = format!(
-            "$dev = Get-PnpDevice -Class Display | Where-Object {{ $_.InstanceId -like '{}*' }} | Select-Object -First 1; \
-             if ($dev) {{ pnputil {} $dev.InstanceId; exit $LASTEXITCODE }} else {{ exit 2 }}",
-            RTX_4090_HWID_MATCH, action
+        use std::process::Command;
+
+        let Some(instance_id) = crate::dgpu_power::find_nvidia_gpu_instance_id() else {
+            warn!("No NVIDIA GPU PnP instance found for legacy PCIe toggle");
+            return Ok(false);
+        };
+
+        let action = if enable {
+            "/enable-device"
+        } else {
+            "/disable-device"
+        };
+        let pnputil = format!(
+            "{}\\System32\\pnputil.exe",
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())
         );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+
+        let out = Command::new(&pnputil)
+            .args([action, &instance_id])
             .creation_flags(0x0800_0000)
             .output()?;
 
         if out.status.success() {
-            info!("RTX 4090 PCIe device {} succeeded", action);
+            info!(
+                "RTX 4090 PCIe device {} succeeded ({})",
+                action, instance_id
+            );
             Ok(true)
         } else {
             let stderr = String::from_utf8_lossy(&out.stderr);

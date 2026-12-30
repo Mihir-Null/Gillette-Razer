@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-  Creates the GitHub repository 'Gillette-Razer' under your account and pushes 'main'.
+  Creates the GitHub repository 'GilletteCtl' under your account and pushes 'main'.
   Uses GitHub CLI (`gh`) if installed, or prints manual git remote commands.
 #>
 param(
-    [string]$RepoName = "Gillette-Razer",
+    [string]$RepoName = "GilletteCtl",
     [ValidateSet("private", "public")]
     [string]$Visibility = "private"
 )

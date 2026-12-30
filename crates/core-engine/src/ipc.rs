@@ -1,7 +1,8 @@
-//! Loopback JSON-RPC protocol between `gillette-daemon` and GUI/CLI,
-//! plus atomic `%LOCALAPPDATA%\gillette-razer\status.json` writer for YASB.
+//! Loopback JSON-RPC protocol between `gillettectl-daemon` and GUI/CLI,
+//! plus atomic `%LOCALAPPDATA%\GilletteCtl\status.json` writer for YASB.
 
-use crate::config::{status_json_path, AppMode, GilletteRazerConfig};
+use crate::config::{status_json_path, AppMode, GilletteCtlConfig};
+use crate::wakes::{WakeEvent, WakeSuspect};
 use anyhow::Result;
 use razer_hid::blade18::KeyboardEffect;
 use razer_hid::cooling_pad::PadRgbEffect;
@@ -25,6 +26,18 @@ pub struct DaemonStatus {
     pub battery_care_limit: u8,
     pub one_time_full_charge: bool,
     pub hard_disable_dgpu: bool,
+    #[serde(default)]
+    pub umd_block_enabled: bool,
+    #[serde(default)]
+    pub umd_block_helper_connected: bool,
+    #[serde(default)]
+    pub umd_block_active: bool,
+    #[serde(default)]
+    pub external_display_on_nvidia: bool,
+    #[serde(default)]
+    pub recent_wakes: Vec<WakeEvent>,
+    #[serde(default)]
+    pub wake_suspects: Vec<WakeSuspect>,
     pub telemetry: SystemTelemetry,
     pub conflicts: Vec<ConflictWarning>,
     pub last_event: String,
@@ -35,12 +48,20 @@ pub struct DaemonStatus {
 pub enum IpcRequest {
     GetStatus,
     GetConfig,
-    SetMode { mode: AppMode, lock_override: bool },
+    SetMode {
+        mode: AppMode,
+        lock_override: bool,
+    },
     SetAutoSwitch(bool),
     SetPadManualRpm(Option<u16>),
     SetBladeManualRpm(Option<u16>),
     RestoreAutoFans,
-    SetBatteryCare { enabled: bool, limit_percent: u8, one_time_full: bool },
+    SetBatteryCare {
+        enabled: bool,
+        limit_percent: u8,
+        one_time_full: bool,
+    },
+    SetUmdBlock(bool),
     SetHardDisableDgpu(bool),
     SetLighting {
         kb_brightness: u8,
@@ -51,14 +72,14 @@ pub enum IpcRequest {
         pad_color: [u8; 3],
         pad_brightness: u8,
     },
-    UpdateConfig(Box<GilletteRazerConfig>),
+    UpdateConfig(Box<GilletteCtlConfig>),
     Ping,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcResponse {
     Status(Box<DaemonStatus>),
-    Config(Box<GilletteRazerConfig>),
+    Config(Box<GilletteCtlConfig>),
     Ok(String),
     Error(String),
 }

@@ -1,4 +1,4 @@
-//! Persistent TOML configuration schema for Gillette-Razer.
+//! Persistent TOML configuration schema for GilletteCtl.
 
 use anyhow::Result;
 use directories::ProjectDirs;
@@ -58,6 +58,13 @@ pub struct AutoSwitchConfig {
     pub game_processes: Vec<String>,
 }
 
+fn default_dc_epp() -> u8 {
+    80
+}
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MobileModeConfig {
     pub ec_perf_mode: PerfMode,
@@ -68,10 +75,28 @@ pub struct MobileModeConfig {
     pub display_refresh_hz: u32,
     pub windows_power_overlay: WindowsPowerOverlay,
     pub disable_cpu_boost_on_dc: bool,
+    /// Heterogeneous Intel HX EPP & EPP2 preference on DC (0 = max perf, 100 = max efficiency).
+    #[serde(default = "default_dc_epp")]
+    pub dc_epp_percent: u8,
+    /// Force Windows Energy Saver on DC (`EnergySaverAt = 100%`).
+    #[serde(default = "default_true")]
+    pub force_energy_saver_on_dc: bool,
+    /// Set Wi-Fi adapter to Maximum Power Saving on DC.
+    #[serde(default = "default_true")]
+    pub wifi_max_power_saving_on_dc: bool,
+    /// Signal the opt-in `SYSTEM` UMD lock helper (`gillettectl-helper --block`) while in Mobile
+    /// mode on battery when no external display is driven by the RTX 4090.
+    #[serde(default = "default_true")]
+    pub enable_umd_block: bool,
+    /// Skip periodic Blade 18 EC fan RPM HID reads in Mobile mode to avoid waking USB/EC.
+    #[serde(default = "default_true")]
+    pub skip_ec_fan_poll_in_mobile: bool,
     pub keyboard_brightness: u8,
     pub logo_on: bool,
     pub pad_rgb_off: bool,
     pub soft_dgpu_blocklist: Vec<String>,
+    /// Legacy hard PCIe disable via `pnputil`. Deprecated: removes RTD3 `_PR3` driver power
+    /// management and can increase idle draw by 15–25 W; prefer `enable_umd_block`.
     pub hard_disable_dgpu: bool,
 }
 
@@ -107,7 +132,7 @@ pub struct KeyboardPreset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GilletteRazerConfig {
+pub struct GilletteCtlConfig {
     pub active_mode: AppMode,
     pub auto_switch_enabled: bool,
     pub reassert_on_resume: bool,
@@ -122,7 +147,10 @@ pub struct GilletteRazerConfig {
     pub keyboard_presets: Vec<KeyboardPreset>,
 }
 
-impl Default for GilletteRazerConfig {
+/// Backwards-compatible alias for any external callers referencing the v0.1 name.
+pub type GilletteRazerConfig = GilletteCtlConfig;
+
+impl Default for GilletteCtlConfig {
     fn default() -> Self {
         Self {
             active_mode: AppMode::Work,
@@ -156,6 +184,11 @@ impl Default for GilletteRazerConfig {
                 display_refresh_hz: 60,
                 windows_power_overlay: WindowsPowerOverlay::BestPowerEfficiency,
                 disable_cpu_boost_on_dc: true,
+                dc_epp_percent: 80,
+                force_energy_saver_on_dc: true,
+                wifi_max_power_saving_on_dc: true,
+                enable_umd_block: true,
+                skip_ec_fan_poll_in_mobile: true,
                 keyboard_brightness: 0,
                 logo_on: false,
                 pad_rgb_off: true,
@@ -248,13 +281,34 @@ impl Default for GilletteRazerConfig {
                 lights_always_on: false,
             },
             keyboard_presets: vec![
-                KeyboardPreset { name: "White".into(), color: [255, 255, 255] },
-                KeyboardPreset { name: "Razer Green".into(), color: [68, 214, 44] },
-                KeyboardPreset { name: "Red".into(), color: [255, 0, 0] },
-                KeyboardPreset { name: "Blue".into(), color: [0, 80, 255] },
-                KeyboardPreset { name: "Purple".into(), color: [128, 0, 255] },
-                KeyboardPreset { name: "Sunset".into(), color: [255, 110, 40] },
-                KeyboardPreset { name: "Ocean".into(), color: [0, 180, 255] },
+                KeyboardPreset {
+                    name: "White".into(),
+                    color: [255, 255, 255],
+                },
+                KeyboardPreset {
+                    name: "Razer Green".into(),
+                    color: [68, 214, 44],
+                },
+                KeyboardPreset {
+                    name: "Red".into(),
+                    color: [255, 0, 0],
+                },
+                KeyboardPreset {
+                    name: "Blue".into(),
+                    color: [0, 80, 255],
+                },
+                KeyboardPreset {
+                    name: "Purple".into(),
+                    color: [128, 0, 255],
+                },
+                KeyboardPreset {
+                    name: "Sunset".into(),
+                    color: [255, 110, 40],
+                },
+                KeyboardPreset {
+                    name: "Ocean".into(),
+                    color: [0, 180, 255],
+                },
             ],
         }
     }
@@ -265,15 +319,29 @@ pub fn config_path() -> PathBuf {
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             return PathBuf::from(appdata)
-                .join("gillette-razer")
+                .join("GilletteCtl")
                 .join("config.toml");
         }
     }
-    if let Some(dirs) = ProjectDirs::from("io", "gilletterazer", "gillette-razer") {
+    if let Some(dirs) = ProjectDirs::from("io", "gillettectl", "GilletteCtl") {
         dirs.config_dir().join("config.toml")
     } else {
-        PathBuf::from("gillette-razer.toml")
+        PathBuf::from("gillettectl.toml")
     }
+}
+
+fn legacy_config_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Some(
+                PathBuf::from(appdata)
+                    .join("gillette-razer")
+                    .join("config.toml"),
+            );
+        }
+    }
+    None
 }
 
 pub fn status_json_path() -> PathBuf {
@@ -281,28 +349,40 @@ pub fn status_json_path() -> PathBuf {
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             return PathBuf::from(local)
-                .join("gillette-razer")
+                .join("GilletteCtl")
                 .join("status.json");
         }
     }
-    if let Some(dirs) = ProjectDirs::from("io", "gilletterazer", "gillette-razer") {
+    if let Some(dirs) = ProjectDirs::from("io", "gillettectl", "GilletteCtl") {
         dirs.data_local_dir().join("status.json")
     } else {
         PathBuf::from("status.json")
     }
 }
 
-impl GilletteRazerConfig {
+impl GilletteCtlConfig {
     pub fn load_or_create() -> Result<Self> {
         let path = config_path();
         if path.exists() {
             let text = std::fs::read_to_string(&path)?;
-            Ok(toml::from_str(&text)?)
-        } else {
-            let cfg = Self::default();
-            cfg.save()?;
-            Ok(cfg)
+            return Ok(toml::from_str(&text)?);
         }
+
+        // Seamless one-time migration from v0.1 `%APPDATA%\gillette-razer\config.toml`
+        if let Some(legacy) = legacy_config_path() {
+            if legacy.exists() {
+                if let Ok(text) = std::fs::read_to_string(&legacy) {
+                    if let Ok(migrated) = toml::from_str::<Self>(&text) {
+                        let _ = migrated.save();
+                        return Ok(migrated);
+                    }
+                }
+            }
+        }
+
+        let cfg = Self::default();
+        cfg.save()?;
+        Ok(cfg)
     }
 
     pub fn save(&self) -> Result<()> {

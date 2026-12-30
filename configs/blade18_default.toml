@@ -1,5 +1,5 @@
-# Gillette-Razer default configuration for Razer Blade 18 (2023, RZ09-0484UEH4)
-# Copy to %APPDATA%\gillette-razer\config.toml (auto-created on first run)
+# GilletteCtl default configuration for Razer Blade 18 (2023, RZ09-0484UEH4)
+# Copy to %APPDATA%\GilletteCtl\config.toml (auto-created on first run, with automatic migration from v0.1)
 
 active_mode = "Work"
 auto_switch_enabled = true
@@ -13,7 +13,7 @@ limit_percent = 80
 one_time_full_charge = false
 
 [auto_switch]
-# Switch to Mobile automatically on battery or USB-C PD (<110W)
+# Switch to Mobile automatically on battery or USB-C PD (<100W)
 switch_to_mobile_on_battery = true
 # Switch to Work when barrel AC is connected
 switch_to_work_on_ac = true
@@ -37,16 +37,26 @@ cooling_pad_mode = "Off"
 display_refresh_hz = 60
 windows_power_overlay = "BestPowerEfficiency"
 disable_cpu_boost_on_dc = true
+# Heterogeneous Intel i9-13950HX P-core (EPP) + E-core (EPP2) efficiency preference on DC
+dc_epp_percent = 80
+# Force Windows Energy Saver on DC (EnergySaverAt = 100%)
+force_energy_saver_on_dc = true
+# Wi-Fi Maximum Power Saving on DC
+wifi_max_power_saving_on_dc = true
+# Signal opt-in SYSTEM UMD DLL lock helper (gillettectl-helper.exe --block) while in Mobile on battery
+enable_umd_block = true
+# Skip periodic Blade 18 EC HID fan RPM polling in Mobile mode to avoid USB/EC wakeups
+skip_ec_fan_poll_in_mobile = true
 keyboard_brightness = 0
 logo_on = false
 pad_rgb_off = true
-# Option C: Soft dGPU enforcement (always active in Mobile)
+# Soft dGPU waker closer (native Win32 WM_CLOSE, relaunched when returning to Work/Gaming)
 soft_dgpu_blocklist = [
     "wallpaper64.exe",
     "wallpaper32.exe",
     "NVIDIA Overlay.exe",
 ]
-# Option C: Opt-in Hard PCIe Disable of RTX 4090 (requires elevation; off by default)
+# Legacy Hard PCIe Disable (DEPRECATED: removes NVIDIA RTD3 _PR3 and can draw +15-25 W; keep false)
 hard_disable_dgpu = false
 
 [work]

@@ -1,7 +1,12 @@
-//! Dynamic runtime loader for `nvml.dll` with automatic sleep/resume recovery.
+//! Dynamic runtime loader for `nvml.dll` with zero-wake D3 gating and sleep/resume recovery.
 //!
 //! No CUDA SDK is required at build time: `nvml.dll` ships with the NVIDIA Windows driver
 //! in `%SystemRoot%\System32\nvml.dll`.
+//!
+//! CRITICAL ZERO-WAKE GUARANTEE (v0.2):
+//! `NvmlMonitor` NEVER initializes or queries `nvml.dll` when the caller reports that
+//! Windows PnP `DEVPKEY_Device_PowerData` shows the dGPU in RTD3 D3 sleep. Calling any
+//! NVML API while the GPU is in D3 wakes the RTX 4090 die for several seconds (~20–30 W).
 
 use crate::{GpuTelemetry, ThrottleFlags};
 use libloading::Library;
@@ -70,20 +75,21 @@ unsafe impl Send for NvmlState {}
 pub struct NvmlMonitor {
     state: Mutex<Option<NvmlState>>,
     last_retry: Mutex<Option<Instant>>,
+    cached_name: Mutex<String>,
 }
 
 impl NvmlMonitor {
+    /// Creates a lazy `NvmlMonitor` without calling `nvmlInit_v2` yet so starting on battery
+    /// never wakes a sleeping RTX 4090.
     pub fn new() -> Self {
-        let monitor = Self {
+        Self {
             state: Mutex::new(None),
             last_retry: Mutex::new(None),
-        };
-        monitor.try_init();
-        monitor
+            cached_name: Mutex::new("NVIDIA GeForce RTX 4090 Laptop GPU".to_string()),
+        }
     }
 
-    /// Re-initializes NVML safely (called on startup and after S0 Modern Standby resume
-    /// or after re-enabling the RTX 4090 from Mobile Hard-Off).
+    /// Re-initializes NVML safely (called when the GPU is confirmed awake or after resume).
     pub fn try_init(&self) -> bool {
         let mut guard = self.state.lock().unwrap();
         if let Some(old) = guard.take() {
@@ -100,7 +106,9 @@ impl NvmlMonitor {
             r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
         ];
 
-        let lib = candidates.iter().find_map(|p| unsafe { Library::new(p).ok() });
+        let lib = candidates
+            .iter()
+            .find_map(|p| unsafe { Library::new(p).ok() });
         let Some(lib) = lib else {
             debug!("nvml.dll not found; GPU telemetry disabled");
             return false;
@@ -111,55 +119,64 @@ impl NvmlMonitor {
                 Ok(s) => *s,
                 Err(_) => return false,
             };
-            let shutdown_fn = match lib.get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlShutdown\0") {
+            let shutdown_fn =
+                match lib.get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlShutdown\0") {
+                    Ok(s) => *s,
+                    Err(_) => return false,
+                };
+            let get_handle_fn = match lib
+                .get::<unsafe extern "C" fn(c_uint, *mut NvmlDevice) -> NvmlReturn>(
+                    b"nvmlDeviceGetHandleByIndex_v2\0",
+                ) {
                 Ok(s) => *s,
                 Err(_) => return false,
             };
-            let get_handle_fn = match lib.get::<unsafe extern "C" fn(c_uint, *mut NvmlDevice) -> NvmlReturn>(
-                b"nvmlDeviceGetHandleByIndex_v2\0",
-            ) {
+            let get_name_fn = match lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn>(
+                    b"nvmlDeviceGetName\0",
+                ) {
                 Ok(s) => *s,
                 Err(_) => return false,
             };
-            let get_name_fn = match lib.get::<unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn>(
-                b"nvmlDeviceGetName\0",
-            ) {
+            let get_temp_fn = match lib
+                .get::<unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn>(
+                    b"nvmlDeviceGetTemperature\0",
+                ) {
                 Ok(s) => *s,
                 Err(_) => return false,
             };
-            let get_temp_fn = match lib.get::<unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn>(
-                b"nvmlDeviceGetTemperature\0",
-            ) {
+            let get_power_fn = match lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>(
+                    b"nvmlDeviceGetPowerUsage\0",
+                ) {
                 Ok(s) => *s,
                 Err(_) => return false,
             };
-            let get_power_fn = match lib.get::<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>(
-                b"nvmlDeviceGetPowerUsage\0",
-            ) {
+            let get_enforced_limit_fn = match lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>(
+                    b"nvmlDeviceGetEnforcedPowerLimit\0",
+                ) {
                 Ok(s) => *s,
                 Err(_) => return false,
             };
-            let get_enforced_limit_fn = match lib.get::<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>(
-                b"nvmlDeviceGetEnforcedPowerLimit\0",
-            ) {
+            let get_pstate_fn = match lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>(
+                    b"nvmlDeviceGetPerformanceState\0",
+                ) {
                 Ok(s) => *s,
                 Err(_) => return false,
             };
-            let get_pstate_fn = match lib.get::<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>(
-                b"nvmlDeviceGetPerformanceState\0",
-            ) {
+            let get_util_fn = match lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn>(
+                    b"nvmlDeviceGetUtilizationRates\0",
+                ) {
                 Ok(s) => *s,
                 Err(_) => return false,
             };
-            let get_util_fn = match lib.get::<unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn>(
-                b"nvmlDeviceGetUtilizationRates\0",
-            ) {
-                Ok(s) => *s,
-                Err(_) => return false,
-            };
-            let get_mem_fn = match lib.get::<unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn>(
-                b"nvmlDeviceGetMemoryInfo\0",
-            ) {
+            let get_mem_fn = match lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn>(
+                    b"nvmlDeviceGetMemoryInfo\0",
+                ) {
                 Ok(s) => *s,
                 Err(_) => return false,
             };
@@ -176,9 +193,11 @@ impl NvmlMonitor {
                 .map(|s| *s);
 
             let get_graphics_procs_fn = lib
-                .get::<unsafe extern "C" fn(NvmlDevice, *mut c_uint, *mut NvmlProcessInfo) -> NvmlReturn>(
-                    b"nvmlDeviceGetGraphicsRunningProcesses_v3\0",
-                )
+                .get::<unsafe extern "C" fn(
+                    NvmlDevice,
+                    *mut c_uint,
+                    *mut NvmlProcessInfo,
+                ) -> NvmlReturn>(b"nvmlDeviceGetGraphicsRunningProcesses_v3\0")
                 .ok()
                 .map(|s| *s);
 
@@ -209,6 +228,34 @@ impl NvmlMonitor {
             });
             true
         }
+    }
+
+    /// Zero-wake poll: if `gpu_awake` is false, immediately returns a D3 sleep snapshot
+    /// without invoking a single NVML function.
+    pub fn poll_if_awake(
+        &self,
+        gpu_awake: bool,
+        power_state_label: &str,
+        proc_name_lookup: &dyn Fn(u32) -> Option<String>,
+    ) -> GpuTelemetry {
+        if !gpu_awake {
+            let name = self.cached_name.lock().unwrap().clone();
+            return GpuTelemetry {
+                available: false,
+                sleeping_d3: true,
+                power_state: power_state_label.to_string(),
+                name,
+                ..Default::default()
+            };
+        }
+
+        let mut t = self.poll(proc_name_lookup);
+        t.sleeping_d3 = false;
+        t.power_state = power_state_label.to_string();
+        if !t.name.is_empty() {
+            *self.cached_name.lock().unwrap() = t.name.clone();
+        }
+        t
     }
 
     pub fn poll(&self, proc_name_lookup: &dyn Fn(u32) -> Option<String>) -> GpuTelemetry {
@@ -253,7 +300,9 @@ impl NvmlMonitor {
 
             let mut name_buf = [0 as c_char; 96];
             let name = if (st.get_name_fn)(st.device, name_buf.as_mut_ptr(), 96) == NVML_SUCCESS {
-                CStr::from_ptr(name_buf.as_ptr()).to_string_lossy().into_owned()
+                CStr::from_ptr(name_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
             } else {
                 "NVIDIA GPU".to_string()
             };
@@ -311,6 +360,8 @@ impl NvmlMonitor {
 
             GpuTelemetry {
                 available: true,
+                sleeping_d3: false,
+                power_state: "D0 (Awake)".to_string(),
                 name,
                 temp_c: temp as f32,
                 power_w,

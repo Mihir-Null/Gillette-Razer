@@ -1,12 +1,14 @@
 [package]
-name = "gillette-cli"
+name = "gillettectl-gui"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
 core-engine = { path = "../core-engine" }
+eframe.workspace = true
+egui.workspace = true
+egui_plot.workspace = true
+image.workspace = true
 razer-hid = { path = "../razer-hid" }
-serde_json.workspace = true
-telemetry = { path = "../telemetry" }
+win-platform = { path = "../win-platform" }

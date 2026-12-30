@@ -8,9 +8,14 @@
 //! - Cooling Pad (`1532:0F43`, `MI_00`, UsagePage 0x000C:0x0001 Consumer TLC)
 //!   accepts `desiredAccess = 0` or shared RW cleanly.
 
-use crate::packet::{RazerPacket, REPORT_LEN, STATUS_BUSY, STATUS_SUCCESS};
-use crate::{HidError, Result};
+use crate::packet::{RazerPacket, REPORT_LEN, STATUS_SUCCESS};
+#[cfg(windows)]
+use crate::packet::STATUS_BUSY;
+use crate::Result;
+#[cfg(windows)]
+use crate::HidError;
 use std::sync::Mutex;
+#[cfg(windows)]
 use std::time::Duration;
 
 #[derive(Debug, Clone)]

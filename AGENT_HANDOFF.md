@@ -1,94 +1,135 @@
-# Local Agent (`agy`) Bring-Up, GitHub Publish & Deployment Playbook
+# GilletteCtl v0.2.0 — Local Testing, Bring-Up & Deployment Handoff
 
-## Phase 0 — Publish to GitHub (`Gillette-Razer`)
+This document is the step-by-step runbook for building, validating, deploying, and pushing **GilletteCtl v0.2.0** (renamed from `Gillette-Razer`) on the target **2023 Razer Blade 18 (`RZ09-0484UEH4`) + Razer Laptop Cooling Pad (`RC21-0230`)** Windows 11 host (with VBS/HVCI/Secure Boot enabled).
 
-This archive is already a pre-initialized Git repository on branch `main`. To create and push it to your GitHub account:
+---
+
+## 1. What Changed in v0.2.0 (Architecture Summary)
+
+1. **Project & Binary Rename (`Gillette-Razer` → `GilletteCtl`)**
+   - Binaries: `gillettectl-daemon.exe`, `gillettectl-gui.exe`, `gillettectl.exe`, `gillettectl-helper.exe`.
+   - Config path: `%APPDATA%\GilletteCtl\config.toml` (automatically migrates `%APPDATA%\gillette-razer\config.toml` on first launch).
+   - YASB status path: `%LOCALAPPDATA%\GilletteCtl\status.json`.
+   - `scripts/install-autostart.ps1` automatically unregisters the legacy `GilletteRazerDaemon` scheduled task if present.
+2. **Zero-Wake RTD3 dGPU Telemetry (`dgpu_power.rs`, `nvml.rs`, `system.rs`)**
+   - Reads `DEVPKEY_Device_PowerData` (`{a45c254e-df1c-4efd-8020-67d146a850e0}`, pid `32`) via `CM_Locate_DevNodeW` / `CM_Get_DevNode_PropertyW`.
+   - `NvmlMonitor` is now lazy-initialized and **strictly gated** on `!pnp.is_asleep_d3()`. Zero NVML calls are ever issued when the RTX 4090 is in D3.
+   - `TelemetryCollector::poll()` hashes PIDs via `K32EnumProcesses` before invoking `sysinfo::System::refresh_processes()`, cutting idle CPU overhead on battery.
+3. **Direct ACPI Battery Telemetry (`battery.rs`)**
+   - Uses `SetupDiEnumDeviceInterfaces(GUID_DEVCLASS_BATTERY)` + `IOCTL_BATTERY_QUERY_TAG` / `INFORMATION` / `STATUS` for real-time discharge/charge wattage, remaining Wh, health %, cycle count, and estimated runtime.
+   - Filters >250 W post-wake spikes and auto-reopens the handle on tag invalidation.
+4. **Direct `powrprof.dll` + Intel i9-13950HX Heterogeneous EPP/EPP2 (`power.rs`)**
+   - Eliminates `powercfg.exe` spawns. Configures Balanced plan `PERFBOOSTMODE`, both `EPP` (P-cores) and `EPP2` (E-cores, default `80%` on DC in Mobile), `EnergySaverAt = 100%`, `WifiSaving = 3`, and `PowerSetActiveOverlayScheme`.
+5. **Zero-Wake Display Topology & Native Process Closer (`display.rs`, `dgpu.rs`)**
+   - Uses `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` + `HKLM\SOFTWARE\Microsoft\DirectX` NVIDIA LUID matching to detect external monitors driven by the RTX 4090 without waking it.
+   - Replaces PowerShell/`taskkill` spawns in `dgpu.rs` with native `K32EnumProcesses` + `QueryFullProcessImageNameW` + `EnumWindows` / `WM_CLOSE`.
+   - Deprecates legacy `hard_disable_dgpu` (`pnputil /disable-device`), which removes NVIDIA RTD3 `_PR3` management and can draw +15–25 W.
+6. **Opt-In `SYSTEM` Helper (`gillettectl-helper.exe`, `umd_block.rs`, `hdmi.rs`)**
+   - `--block`: Exclusive-locks discovered NVIDIA UMD DLLs after 5 s in D3 on battery when signaled by `gillettectl-daemon` via `Global\GilletteCtlBlockGpuWant`. Releases immediately on AC, external NVIDIA display, daemon exit, or 20 s sustained awake.
+   - `--hdmi`: Disables `HDAUDIO\FUNC_01&VEN_10DE` on battery when no external NVIDIA display is active, with cold-boot parent PCI HDA controller settle.
+7. **Wired Win32 Suspend/Resume & AC/DC Listener (`resume.rs`, `gillettectl-daemon`)**
+   - Background `HWND_MESSAGE` window listens for `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND` and `GUID_ACDC_POWER_SOURCE`, invoking `BladeController::on_system_resume()` and breaking the poll sleep within 250 ms.
+8. **Battery dGPU Wake Attribution (`wakes.rs`)**
+   - Logs every `D3 -> D0` wake on battery and scores recurring suspect processes with an exact log-space binomial upper-tail test, surfaced in both CLI and GUI.
+
+---
+
+## 2. Remote Verification Already Completed
+
+Verified on Rust `1.101.0` before packaging:
+- `cargo test -p razer-hid -p win-platform -p telemetry -p core-engine -p gillettectl-cli -p gillettectl-helper`: **13 / 13 unit tests passed**, 0 warnings.
+- `cargo check --workspace --target x86_64-pc-windows-gnu`: **all 8 crates compiled cleanly** for `x86_64-pc-windows-gnu`, 0 warnings, 0 errors.
+
+---
+
+## 3. Local Build & Verification Runbook (Windows 11 + MSVC)
+
+### Step 1 — Unpack / Sync & Build
+Extract the delivered repository archive (or pull into your local checkout) and run from PowerShell in the repo root:
+
 ```powershell
-.\scripts\publish-github.ps1 -Visibility private   # or -Visibility public
+cargo test --workspace
+cargo build --release --workspace
 ```
 
+Confirm all 4 release binaries exist under `target\release\`:
+- `gillettectl-daemon.exe`
+- `gillettectl-gui.exe`
+- `gillettectl.exe`
+- `gillettectl-helper.exe`
 
-This document is the step-by-step checklist for a local agent running on the target **Razer Blade 18 (2023, `RZ09-0484UEH4`)** with **Rust 1.101.0 (`x86_64-pc-windows-msvc`)** and **MSVC Build Tools 2022**.
-
----
-
-## Phase 1 — Compile & Unit Test (Offline / Zero Hardware Risk)
-
-1. Ensure MSVC linker is on `PATH` (or run inside `VsDevCmd.bat` / `vcvars64.bat` if `link.exe` is not auto-discovered by Cargo):
-   ```powershell
-   $vsPath = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-   cmd /c "`"$vsPath`" && cargo test"
-   cmd /c "`"$vsPath`" && cargo build --release"
-   ```
-2. Verify all unit tests pass:
-   - `razer-hid`: 91-byte packet framing, XOR CRC, Cooling Pad `RPM/50` encoding (`500..=3200`), Fan Off frame, Blade 18 EC command frames.
-   - `core-engine`: Piece-wise linear fan curve interpolation, hysteresis up/down deadband, rate limiting, mode transitions on `MockTransport`, failsafe restore.
-3. Fix any minor `windows-sys 0.59` or `egui 0.29` / `tray-icon` compiler warnings or API adjustments if Cargo resolves slightly different minor versions.
-
----
-
-## Phase 2 — Read-Only Live Hardware Probe (`02A0` + `0F43`)
-
-**Before touching live HID, pause `razer-tray.exe` and `FanControl.exe` so only one process talks to `02A0` and `0F43`.**
+### Step 2 — Read-Only Diagnostic Probe (Before Starting Daemon)
+Run the probe both **on AC** and **on Battery** (unplugged, internal display only, wait ~15 s after unplugging):
 
 ```powershell
-.\target\release\gillette-cli.exe probe
+.\target\release\gillettectl.exe probe
 ```
 
-Verify the probe output reports:
-1. **Blade 18 (`1532:02A0`, `MI_02`)**: Opened with `desiredAccess = 0` (`NO_ACCESS`), `HidP_GetCaps` reports `FeatureReportByteLength = 91`.
-   - Confirm `GET_PERF_MODE` (`0x0d/0x82`), `GET_FAN_RPM` (`0x0d/0x81`), `GET_BATTERY_CARE` (`0x07/0x92`), and `GET_KB_BRIGHTNESS` (`0x0e/0x84`) return status `0x02` (OK).
-   - **Protocol verification note:** If any Blade 18 EC command returns status `0x03` (Failure) or `0x05` (Not Supported) on BIOS `2.05` / EC `1.7`, cross-check the exact command class/id/tx_id against `blauzim/razer-ctl` or `izacus/blade-helper` (`librazer/src/command.rs`) and patch the constant in `crates/razer-hid/src/blade18.rs`.
-2. **Cooling Pad (`1532:0F43`, `MI_00`)**: Opened cleanly, `FeatureReportByteLength = 91`.
-   - Confirm `GET_FIRMWARE` (`0x00/0x81`) and `GET_FAN_RPM` readback succeed.
-3. **NVML (`nvml.dll`)**: Confirm GPU temperature, power draw, enforced limit (`115 W` vs `175 W`), P-state, throttle reason bitmasks, and active processes (`wallpaper64.exe`, etc.) populate cleanly.
+Verify the JSON/console output shows:
+1. `Blade 18 (1532:02A0)` and `Cooling Pad (1532:0F43)` HID probes succeed (if connected).
+2. `dGPU PnP Power State (zero-wake)`: `AwakeD0` when plugged in / driving external monitor, and `AsleepD3` when on battery after idle.
+3. `Display Topology`: correctly identifies `internal_device` (`2560x1600`) and `any_display_on_nvidia: true` when `NOPSYSINCSCEPTREZ27` is plugged into the RTX 4090, and `false` when unplugged.
+4. `NVIDIA HDMI Audio Devices`: lists `HDAUDIO\FUNC_01&VEN_10DE...` with its parent PCI controller ID.
+5. `Discovered NVIDIA UMD DLLs`: non-zero count (typically 8–16 DLLs).
+6. `Telemetry.battery`: `available: true`, plausible `rate_w` (e.g., 10–25 W on battery), `health_pct`, `cycle_count`, `est_runtime_mins`.
 
----
+### Step 3 — User-Mode Daemon & GUI Smoke Test
+1. Stop any running v0.1 `gillette-daemon.exe` instance first.
+2. Start `.\target\release\gillettectl-daemon.exe` and `.\target\release\gillettectl-gui.exe`.
+3. In Windows **Settings → System → Display → Graphics**, add `gillettectl-gui.exe` and set it to **Power saving (Intel UHD Graphics)** so opening the GUI never wakes the RTX 4090.
+4. Test CLI commands:
+   ```powershell
+   .\target\release\gillettectl.exe status
+   .\target\release\gillettectl.exe mode mobile
+   .\target\release\gillettectl.exe mode work
+   .\target\release\gillettectl.exe auto on
+   ```
+5. Verify **Zero-Wake Battery Test** (unplugged, Mobile mode, wait 20 s):
+   - `gillettectl status` shows `GPU: D3 Sleep (0 W, zero-wake)`.
+   - Battery drain drops steadily (target ~10–16 W at low screen brightness on i9-13950HX + 18" IPS).
+   - Tray tooltip displays `GilletteCtl · Mobile · -XX.XW | CPU XX°C · GPU D3 Sleep (0W) · Pad 0 RPM`.
+6. Verify **Modern Standby Resume Test**:
+   - Put the laptop to sleep for 15 s, wake it, and confirm `gillettectl-daemon` logs `WM_POWERBROADCAST: system resumed from sleep/standby`, refreshes the battery handle, and re-asserts the active mode without waking a sleeping GPU.
 
-## Phase 3 — Live Mode Verification (Safe Incremental Tests)
+### Step 4 — Optional `SYSTEM` Helper Bring-Up (Elevated PowerShell)
+Only install if you want the zero-wake NVIDIA UMD DLL exclusive lock and/or battery HDMI audio toggle:
 
-Start the daemon in foreground with debug logging first:
 ```powershell
-$env:RUST_LOG = "info,razer_hid=debug,core_engine=debug"
-.\target\release\gillette-daemon.exe
+# Install both --block and --hdmi SYSTEM tasks
+.\scripts\install-system-helpers.ps1
+
+# Verify both tasks are Running
+Get-ScheduledTask -TaskName "GilletteCtl*" | Select-Object TaskName, State
 ```
 
-In a second terminal, test each mode via CLI:
-1. **Cooling Pad test**:
-   ```powershell
-   .\target\release\gillette-cli.exe fan pad 1200
-   Start-Sleep 3
-   .\target\release\gillette-cli.exe fan pad off
-   ```
-   Confirm the pad spins up audibly and shuts completely off.
-2. **Work mode**:
-   ```powershell
-   .\target\release\gillette-cli.exe mode work
-   .\target\release\gillette-cli.exe status
-   ```
-   Verify Blade 18 switches out of Silent (`115 W` cap lifted), Cooling Pad runs at quiet baseline, internal panel is `240 Hz`.
-3. **Gaming mode (HyperBoost emulation)**:
-   ```powershell
-   .\target\release\gillette-cli.exe mode gaming
-   .\target\release\gillette-cli.exe status
-   ```
-   Verify EC enters `Custom (CPU Boost + GPU High)`, Windows Power Overlay switches to `Best Performance`, Cooling Pad ramps toward `3200 RPM` under load, and NVML reports enforced limit up to `175 W` under GPU load.
-4. **Mobile mode**:
-   ```powershell
-   .\target\release\gillette-cli.exe mode mobile
-   .\target\release\gillette-cli.exe status
-   ```
-   Verify internal panel switches to `60 Hz`, `wallpaper64.exe` is stopped (and restarted when returning to `Work`), keyboard backlight dims to `0%`, and RTX 4090 drops toward `P8` / RTD3.
-   *(If testing Option C Hard PCIe Disable, run the elevated toggle test only when no external monitor is wired exclusively to the 4090.)*
-5. **Failsafe & Sleep test**:
-   - Press `Ctrl+C` in the daemon terminal → verify Blade 18 fans revert to `Auto` and Cooling Pad receives `Fan Off`.
-   - Test Modern Standby sleep/resume → verify NVML re-initializes cleanly without `NVAPI_API_NOT_INITIALIZED`-style crashes and the active mode re-asserts.
+Verify in `gillettectl status` and the GUI **Power & Battery** tab:
+- `HELPER CONNECTED` badge turns emerald green.
+- On battery (Mobile mode, no external NVIDIA monitor): after 5 s in D3, `umd_block_active` becomes `true`, and launching an Electron/browser app does NOT wake the RTX 4090.
+- Plugging in AC or plugging in the external monitor immediately releases the lock (`umd_block_active: false`) with zero display flicker or driver error.
+- To roll back completely at any time:
+  ```powershell
+  .\scripts\install-system-helpers.ps1 -Uninstall
+  ```
+
+### Step 5 — Install Autostart & Update YASB
+```powershell
+.\scripts\install-autostart.ps1
+```
+Update your YASB `config.yaml` widget path from `%LOCALAPPDATA%\gillette-razer\status.json` to `%LOCALAPPDATA%\GilletteCtl\status.json` (see `scripts/yasb-widget-snippet.yaml`).
 
 ---
 
-## Phase 4 — GUI, YASB & Autostart Deployment
+## 4. GitHub Repository Rename & Push Checklist
 
-1. Launch `.\target\release\gillette-gui.exe` and verify all 5 tabs render smoothly (Dashboard, Thermal & Curves, Power & Battery, Lighting, Automation & Diagnostics).
-2. Check `%LOCALAPPDATA%\gillette-razer\status.json` is updating atomically every 2 seconds, and optionally merge `scripts/yasb-widget-snippet.yaml` into the user's YASB config.
-3. Disable `razer-tray.exe` startup and `FanControl` startup (keep `XTU3SERVICE` noted or disabled only if user approves).
-4. Run `.\scripts\install-autostart.ps1` to install binaries to `%LOCALAPPDATA%\Gillette-Razer\` and register a logon Scheduled Task for `gillette-daemon.exe`.
+1. On GitHub (`https://github.com/Mihir-Null/Gillette-Razer/settings`), rename the repository from **`Gillette-Razer`** to **`GilletteCtl`** (GitHub automatically redirects old URLs).
+2. Update your local remote and push:
+   ```powershell
+   git remote set-url origin https://github.com/Mihir-Null/GilletteCtl.git
+   git push -u origin main
+   git tag -a v0.2.0 -m "GilletteCtl v0.2.0 — Zero-wake RTD3, Battery IOCTL, powrprof EPP/EPP2, UMD Lock & HDMI helpers"
+   git push origin v0.2.0
+   ```
+3. (Optional) Build the updated WiX MSI installer:
+   ```powershell
+   .\scripts\build-msi.ps1
+   ```

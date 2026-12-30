@@ -1,0 +1,17 @@
+[package]
+name = "gillettectl-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gillettectl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+core-engine = { path = "../core-engine" }
+razer-hid = { path = "../razer-hid" }
+serde_json.workspace = true
+telemetry = { path = "../telemetry" }
+win-platform = { path = "../win-platform" }

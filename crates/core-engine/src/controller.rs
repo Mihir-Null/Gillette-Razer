@@ -1,23 +1,27 @@
-//! Central hardware & thermal orchestrator with mandatory failsafe watchdog.
+//! Central hardware & thermal orchestrator with mandatory failsafe watchdog,
+//! zero-wake dGPU RTD3 management, UMD lock signaling, and wake attribution.
 
-use crate::config::{AppMode, GilletteRazerConfig, FanControlMode};
+use crate::config::{AppMode, FanControlMode, GilletteCtlConfig};
 use crate::curve::CurveState;
 use crate::ipc::{write_yasb_status, DaemonStatus};
+use crate::wakes::WakeTracker;
 use chrono::Utc;
 use razer_hid::blade18::{Blade18Device, KeyboardEffect, PerfMode};
 use razer_hid::cooling_pad::{CoolingPadDevice, PadRgbEffect, PAD_MAX_RPM};
+use std::time::{Duration, Instant};
 use telemetry::system::TelemetryCollector;
 use tracing::{error, info, warn};
 use win_platform::conflicts::detect_conflicts;
 use win_platform::dgpu::{relaunch_dgpu_wakers, set_dgpu_pcie_enabled, stop_dgpu_wakers};
-use win_platform::display::set_internal_panel_refresh_hz;
-use win_platform::power::apply_windows_power;
+use win_platform::display::{query_display_topology, set_internal_panel_refresh_hz};
+use win_platform::power::{apply_windows_power_profile, PowerProfileSettings};
+use win_platform::umd_block::UmdBlockClient;
 
 const PANIC_CPU_TEMP_C: f32 = 96.0;
 const PANIC_GPU_TEMP_C: f32 = 86.0;
 
 pub struct BladeController {
-    pub config: GilletteRazerConfig,
+    pub config: GilletteCtlConfig,
     pub blade: Option<Blade18Device>,
     pub pad: Option<CoolingPadDevice>,
     telemetry: TelemetryCollector,
@@ -32,14 +36,21 @@ pub struct BladeController {
     last_event: String,
     dgpu_hard_disabled: bool,
     stopped_waker_paths: Vec<String>,
+    umd_block: Option<UmdBlockClient>,
+    last_umd_connect_attempt: Option<Instant>,
+    external_display_on_nvidia: bool,
+    last_topology_check: Option<Instant>,
+    wake_tracker: WakeTracker,
 }
 
 impl BladeController {
     pub fn new(
-        config: GilletteRazerConfig,
+        config: GilletteCtlConfig,
         blade: Option<Blade18Device>,
         pad: Option<CoolingPadDevice>,
     ) -> Self {
+        let umd_block = UmdBlockClient::connect();
+        let topo = query_display_topology();
         Self {
             config,
             blade,
@@ -56,6 +67,11 @@ impl BladeController {
             last_event: "Initialized".into(),
             dgpu_hard_disabled: false,
             stopped_waker_paths: Vec::new(),
+            umd_block,
+            last_umd_connect_attempt: Some(Instant::now()),
+            external_display_on_nvidia: topo.any_display_on_nvidia,
+            last_topology_check: Some(Instant::now()),
+            wake_tracker: WakeTracker::new(),
         }
     }
 
@@ -68,7 +84,14 @@ impl BladeController {
         self.pad_manual_override = None;
         self.blade_manual_override = None;
 
-        // Re-enable RTX 4090 PCIe device if leaving Mobile Hard-Off
+        // Release UMD lock immediately when leaving Mobile mode
+        if mode != AppMode::Mobile {
+            if let Some(client) = &mut self.umd_block {
+                client.set_want(false);
+            }
+        }
+
+        // Re-enable RTX 4090 PCIe device if leaving Legacy Mobile Hard-Off
         if mode != AppMode::Mobile && self.dgpu_hard_disabled {
             if let Ok(true) = set_dgpu_pcie_enabled(true) {
                 self.dgpu_hard_disabled = false;
@@ -98,9 +121,15 @@ impl BladeController {
                     }
                 }
                 let _ = set_internal_panel_refresh_hz(m.display_refresh_hz);
-                let _ = apply_windows_power(m.windows_power_overlay, m.disable_cpu_boost_on_dc);
+                let _ = apply_windows_power_profile(PowerProfileSettings {
+                    overlay: m.windows_power_overlay,
+                    disable_cpu_boost_on_dc: m.disable_cpu_boost_on_dc,
+                    dc_epp_percent: m.dc_epp_percent,
+                    force_energy_saver_on_dc: m.force_energy_saver_on_dc,
+                    wifi_max_power_saving_on_dc: m.wifi_max_power_saving_on_dc,
+                });
 
-                // Option C Soft Layer: stop known dGPU wakers (e.g. wallpaper64.exe)
+                // Soft Layer: gracefully close known dGPU wakers (e.g. wallpaper64.exe)
                 let stopped = stop_dgpu_wakers(&m.soft_dgpu_blocklist);
                 let mut stopped_names = Vec::with_capacity(stopped.len());
                 for s in stopped {
@@ -111,15 +140,28 @@ impl BladeController {
                         }
                     }
                 }
-                // Option C Hard Layer (opt-in elevated toggle)
-                if m.hard_disable_dgpu {
+
+                // Refresh display topology before arming UMD lock
+                let topo = query_display_topology();
+                self.external_display_on_nvidia = topo.any_display_on_nvidia;
+                self.last_topology_check = Some(Instant::now());
+
+                if let Some(client) = &mut self.umd_block {
+                    let want = m.enable_umd_block && !self.external_display_on_nvidia;
+                    client.set_want(want);
+                }
+
+                // Legacy Hard Layer (deprecated opt-in; never enabled by default)
+                if m.hard_disable_dgpu && !self.external_display_on_nvidia {
                     if let Ok(true) = set_dgpu_pcie_enabled(false) {
                         self.dgpu_hard_disabled = true;
                     }
                 }
                 self.last_event = format!(
-                    "Switched to Mobile (60Hz, stopped {:?}, hard_dgpu_off={})",
-                    stopped_names, self.dgpu_hard_disabled
+                    "Switched to Mobile (60Hz, EPP={}%, stopped {:?}, umd_lock={})",
+                    m.dc_epp_percent,
+                    stopped_names,
+                    self.umd_block.as_ref().is_some_and(|c| c.is_wanting())
                 );
             }
             AppMode::Work => {
@@ -139,7 +181,10 @@ impl BladeController {
 
     fn apply_active_mode(&mut self, m: &crate::config::ActiveModeConfig, label: &str) {
         if let Some(b) = &self.blade {
-            let manual_fans = matches!(m.blade_fan_mode, FanControlMode::Curve | FanControlMode::Manual(_));
+            let manual_fans = matches!(
+                m.blade_fan_mode,
+                FanControlMode::Curve | FanControlMode::Manual(_)
+            );
             let _ = b.set_perf_mode(m.ec_perf_mode, manual_fans);
             if m.ec_perf_mode == PerfMode::Custom {
                 let _ = b.set_cpu_boost(m.cpu_boost);
@@ -149,14 +194,21 @@ impl BladeController {
             let _ = b.set_logo_on(m.logo_on);
         }
         let _ = set_internal_panel_refresh_hz(m.display_refresh_hz);
-        let _ = apply_windows_power(m.windows_power_overlay, false);
+        let _ = apply_windows_power_profile(PowerProfileSettings {
+            overlay: m.windows_power_overlay,
+            disable_cpu_boost_on_dc: false,
+            dc_epp_percent: 50,
+            force_energy_saver_on_dc: false,
+            wifi_max_power_saving_on_dc: false,
+        });
         self.apply_lighting();
         self.last_event = format!("Switched to {}", label);
     }
 
     pub fn apply_battery_care(&mut self) {
         if let Some(b) = &self.blade {
-            let enabled = self.config.battery_care.enabled && !self.config.battery_care.one_time_full_charge;
+            let enabled =
+                self.config.battery_care.enabled && !self.config.battery_care.one_time_full_charge;
             let limit = self.config.battery_care.limit_percent;
             if let Err(e) = b.set_battery_care(enabled, limit) {
                 warn!("Failed to apply Battery Care: {}", e);
@@ -201,9 +253,13 @@ impl BladeController {
         let _ = self.config.save();
     }
 
-    /// Emergency / shutdown failsafe: revert Blade 18 to EC Auto fans and stop Cooling Pad.
+    /// Emergency / shutdown failsafe: revert Blade 18 to EC Auto fans, stop Cooling Pad,
+    /// and release any UMD DLL lock so the GPU is never left locked.
     pub fn failsafe_restore(&mut self) {
         warn!("Executing thermal failsafe: restoring Blade Auto fans and stopping Cooling Pad");
+        if let Some(client) = &mut self.umd_block {
+            client.set_want(false);
+        }
         if let Some(b) = &self.blade {
             let _ = b.restore_auto_fans();
         }
@@ -224,9 +280,10 @@ impl BladeController {
         self.failsafe_restore();
     }
 
-    /// Called on Windows S0 Modern Standby resume (`PBT_APMRESUMEAUTOMATIC`).
+    /// Called on Windows S0 Modern Standby / S3 resume (`PBT_APMRESUMEAUTOMATIC`).
     pub fn on_system_resume(&mut self) {
-        info!("System resumed from sleep: re-initializing NVML and re-asserting profile");
+        info!("System resumed from sleep: refreshing battery handle, NVML (if awake), and profile");
+        self.telemetry.reinit_battery();
         let _ = self.telemetry.reinit_gpu();
         if self.config.reassert_on_resume {
             let mode = self.config.active_mode;
@@ -240,9 +297,49 @@ impl BladeController {
         let procs = self.telemetry.running_process_names();
         let mut conflicts = detect_conflicts(&procs);
 
-        // Surface Blade 18 USB-C PD shadowing quirk (AC=true yet GPU capped <100W)
+        // Periodically refresh zero-wake display topology (every 5s) to detect external NVIDIA monitors
+        let should_check_topo = self
+            .last_topology_check
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        if should_check_topo {
+            let topo = query_display_topology();
+            if topo.any_display_on_nvidia != self.external_display_on_nvidia {
+                info!(
+                    "External display on NVIDIA changed: {} -> {}",
+                    self.external_display_on_nvidia, topo.any_display_on_nvidia
+                );
+                self.external_display_on_nvidia = topo.any_display_on_nvidia;
+            }
+            self.last_topology_check = Some(Instant::now());
+        }
+
+        // Periodically try connecting to the opt-in SYSTEM UMD helper if not yet connected
+        if self.umd_block.is_none()
+            && self
+                .last_umd_connect_attempt
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.umd_block = UmdBlockClient::connect();
+            self.last_umd_connect_attempt = Some(Instant::now());
+        }
+
+        // Track D3 -> D0 wakes on battery for suspect attribution
+        if let Some(wake_ev) = self.wake_tracker.observe(
+            tel.ac_online,
+            tel.gpu.sleeping_d3,
+            &tel.gpu.active_processes,
+            &procs,
+        ) {
+            info!(
+                "Battery dGPU wake detected (gpu_procs={:?}, new_procs={:?})",
+                wake_ev.active_gpu_procs, wake_ev.newly_seen_procs
+            );
+        }
+
+        // Surface Blade 18 USB-C PD shadowing quirk (AC=true yet awake GPU capped <100W)
         if tel.ac_online
             && tel.gpu.available
+            && !tel.gpu.sleeping_d3
             && tel.gpu.enforced_limit_w > 0.0
             && tel.gpu.enforced_limit_w < 100.0
         {
@@ -253,6 +350,15 @@ impl BladeController {
                     "GPU capped at {:.0} W while AC=true — laptop appears latched on USB-C PD. Briefly unplug USB-C PD to re-handshake the 330 W barrel brick.",
                     tel.gpu.enforced_limit_w
                 ),
+            });
+        }
+
+        // Warn if legacy hard PCIe disable is turned on
+        if self.config.mobile.hard_disable_dgpu {
+            conflicts.push(win_platform::conflicts::ConflictWarning {
+                name: "Legacy Hard dGPU Disable".into(),
+                severity: "MEDIUM".into(),
+                advice: "Hard PCIe disable removes NVIDIA RTD3 _PR3 management and can increase idle draw by 15-25 W. Prefer UMD DLL Lock instead.".into(),
             });
         }
 
@@ -267,17 +373,34 @@ impl BladeController {
         if self.config.auto_switch_enabled && !self.manual_override_locked && !self.failsafe_hold {
             let desired_mode = self.evaluate_auto_mode(&tel, &procs);
             if desired_mode != self.config.active_mode {
-                info!("Auto-switching mode: {:?} -> {:?}", self.config.active_mode, desired_mode);
+                info!(
+                    "Auto-switching mode: {:?} -> {:?}",
+                    self.config.active_mode, desired_mode
+                );
                 self.apply_mode(desired_mode, false);
             }
         }
 
+        // Keep UMD lock synced with live AC, mode, and external NVIDIA display guard
+        if let Some(client) = &mut self.umd_block {
+            let want = self.config.active_mode == AppMode::Mobile
+                && !tel.ac_online
+                && self.config.mobile.enable_umd_block
+                && !self.external_display_on_nvidia;
+            client.set_want(want);
+        }
+
         // Thermal panic guard
-        let combined_temp = tel.cpu_temp_c.max(tel.gpu.temp_c);
-        if tel.cpu_temp_c >= PANIC_CPU_TEMP_C || tel.gpu.temp_c >= PANIC_GPU_TEMP_C {
+        let gpu_temp_for_fan = if tel.gpu.sleeping_d3 {
+            0.0
+        } else {
+            tel.gpu.temp_c
+        };
+        let combined_temp = tel.cpu_temp_c.max(gpu_temp_for_fan);
+        if tel.cpu_temp_c >= PANIC_CPU_TEMP_C || gpu_temp_for_fan >= PANIC_GPU_TEMP_C {
             error!(
                 "THERMAL PANIC (CPU {:.1}C / GPU {:.1}C): forcing max cooling!",
-                tel.cpu_temp_c, tel.gpu.temp_c
+                tel.cpu_temp_c, gpu_temp_for_fan
             );
             if let Some(p) = &self.pad {
                 if let Ok(rpm) = p.set_rpm(PAD_MAX_RPM) {
@@ -289,7 +412,7 @@ impl BladeController {
             }
             self.last_event = format!(
                 "Thermal Panic Guard active (CPU {:.0}C / GPU {:.0}C)",
-                tel.cpu_temp_c, tel.gpu.temp_c
+                tel.cpu_temp_c, gpu_temp_for_fan
             );
         } else if self.failsafe_hold {
             if let Some(b) = &self.blade {
@@ -322,6 +445,12 @@ impl BladeController {
             battery_care_limit: self.config.battery_care.limit_percent,
             one_time_full_charge: self.config.battery_care.one_time_full_charge,
             hard_disable_dgpu: self.config.mobile.hard_disable_dgpu,
+            umd_block_enabled: self.config.mobile.enable_umd_block,
+            umd_block_helper_connected: self.umd_block.is_some(),
+            umd_block_active: self.umd_block.as_ref().is_some_and(|c| c.is_wanting()),
+            external_display_on_nvidia: self.external_display_on_nvidia,
+            recent_wakes: self.wake_tracker.recent_wakes(),
+            wake_suspects: self.wake_tracker.top_suspects(5),
             telemetry: tel,
             conflicts,
             last_event: self.last_event.clone(),
@@ -334,6 +463,7 @@ impl BladeController {
 
     fn evaluate_auto_mode(&self, tel: &telemetry::SystemTelemetry, procs: &[String]) -> AppMode {
         let low_watt_pd = tel.gpu.available
+            && !tel.gpu.sleeping_d3
             && tel.gpu.enforced_limit_w > 0.0
             && tel.gpu.enforced_limit_w < 100.0;
         if (!tel.ac_online || low_watt_pd) && self.config.auto_switch.switch_to_mobile_on_battery {
@@ -366,25 +496,31 @@ impl BladeController {
             let target_pad = match self.config.active_mode {
                 AppMode::Mobile => Some(0),
                 AppMode::Work => match self.config.work.cooling_pad_mode {
-                    FanControlMode::Curve => {
-                        Some(self.pad_curve_state.update(combined_temp, &self.config.work.cooling_pad_curve))
-                    }
+                    FanControlMode::Curve => Some(
+                        self.pad_curve_state
+                            .update(combined_temp, &self.config.work.cooling_pad_curve),
+                    ),
                     FanControlMode::Manual(r) => Some(r),
                     FanControlMode::Off => Some(0),
                     FanControlMode::Auto => None,
                 },
                 AppMode::Gaming => match self.config.gaming.cooling_pad_mode {
-                    FanControlMode::Curve => {
-                        Some(self.pad_curve_state.update(combined_temp, &self.config.gaming.cooling_pad_curve))
-                    }
+                    FanControlMode::Curve => Some(
+                        self.pad_curve_state
+                            .update(combined_temp, &self.config.gaming.cooling_pad_curve),
+                    ),
                     FanControlMode::Manual(r) => Some(r),
                     FanControlMode::Off => Some(0),
                     FanControlMode::Auto => None,
                 },
             };
             if let (Some(rpm), Some(p)) = (target_pad, &self.pad) {
-                if let Ok(q) = p.set_rpm(rpm) {
-                    self.last_pad_rpm = q;
+                // In Mobile mode, avoid redundant HID writes when pad is already at 0 RPM
+                if !(self.config.active_mode == AppMode::Mobile && rpm == 0 && self.last_pad_rpm == 0)
+                {
+                    if let Ok(q) = p.set_rpm(rpm) {
+                        self.last_pad_rpm = q;
+                    }
                 }
             }
         }
@@ -400,16 +536,18 @@ impl BladeController {
             let target_blade = match self.config.active_mode {
                 AppMode::Mobile => None,
                 AppMode::Work => match self.config.work.blade_fan_mode {
-                    FanControlMode::Curve => {
-                        Some(self.blade_curve_state.update(combined_temp, &self.config.work.blade_fan_curve))
-                    }
+                    FanControlMode::Curve => Some(
+                        self.blade_curve_state
+                            .update(combined_temp, &self.config.work.blade_fan_curve),
+                    ),
                     FanControlMode::Manual(r) => Some(r),
                     _ => None,
                 },
                 AppMode::Gaming => match self.config.gaming.blade_fan_mode {
-                    FanControlMode::Curve => {
-                        Some(self.blade_curve_state.update(combined_temp, &self.config.gaming.blade_fan_curve))
-                    }
+                    FanControlMode::Curve => Some(
+                        self.blade_curve_state
+                            .update(combined_temp, &self.config.gaming.blade_fan_curve),
+                    ),
                     FanControlMode::Manual(r) => Some(r),
                     _ => None,
                 },
@@ -419,8 +557,13 @@ impl BladeController {
                     self.last_blade_rpm = q;
                 }
             } else if let Some(b) = &self.blade {
-                if let Ok(rpm) = b.get_fan_rpm() {
-                    self.last_blade_rpm = rpm;
+                // Skip periodic EC HID fan RPM read in Mobile mode to save USB/EC wake power
+                let skip_poll = self.config.active_mode == AppMode::Mobile
+                    && self.config.mobile.skip_ec_fan_poll_in_mobile;
+                if !skip_poll {
+                    if let Ok(rpm) = b.get_fan_rpm() {
+                        self.last_blade_rpm = rpm;
+                    }
                 }
             }
         }
@@ -445,7 +588,7 @@ mod tests {
         let blade_mock = Arc::new(MockTransport::new(RAZER_VID, BLADE_18_2023_PID));
         let pad_mock = Arc::new(MockTransport::new(RAZER_VID, COOLING_PAD_PID));
         let mut ctrl = BladeController::new(
-            GilletteRazerConfig::default(),
+            GilletteCtlConfig::default(),
             Some(Blade18Device::new(blade_mock)),
             Some(CoolingPadDevice::new(pad_mock.clone())),
         );
@@ -466,7 +609,7 @@ mod tests {
         let blade_mock = Arc::new(MockTransport::new(RAZER_VID, BLADE_18_2023_PID));
         let pad_mock = Arc::new(MockTransport::new(RAZER_VID, COOLING_PAD_PID));
         let mut ctrl = BladeController::new(
-            GilletteRazerConfig::default(),
+            GilletteCtlConfig::default(),
             Some(Blade18Device::new(blade_mock)),
             Some(CoolingPadDevice::new(pad_mock.clone())),
         );

@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-  Builds the Gillette-Razer x64 Windows MSI installer using WiX Toolset v7 (wix.exe).
+  Builds the GilletteCtl x64 Windows MSI installer using WiX Toolset v7 (wix.exe).
 .DESCRIPTION
-  Outputs <TargetDir>\wix\Gillette-Razer-<version>-x64.msi.
+  Outputs <TargetDir>\wix\GilletteCtl-<version>-x64.msi.
   If -SkipCargoBuild is omitted, builds release binaries first (using MSVC vcvars64.bat if present).
 #>
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.2.0",
     [string]$TargetDir = "",
     [switch]$SkipCargoBuild
 )
@@ -57,7 +57,7 @@ if (-not $SkipCargoBuild) {
     }
 }
 
-foreach ($exe in @("gillette-daemon.exe", "gillette-gui.exe", "gillette-cli.exe")) {
+foreach ($exe in @("gillettectl-daemon.exe", "gillettectl-gui.exe", "gillettectl.exe")) {
     $p = Join-Path $BinDir $exe
     if (-not (Test-Path $p)) {
         throw "Missing release binary: $p"
@@ -65,7 +65,7 @@ foreach ($exe in @("gillette-daemon.exe", "gillette-gui.exe", "gillette-cli.exe"
 }
 
 $wxs = Join-Path $RepoRoot "wix\main.wxs"
-$msi = Join-Path $OutDir "Gillette-Razer-$Version-x64.msi"
+$msi = Join-Path $OutDir "GilletteCtl-$Version-x64.msi"
 
 & $wix build -arch x64 -ext WixToolset.UI.wixext -culture en-US -d "ProductVersion=$Version" -d "RepoRoot=$RepoRoot" -d "BinDir=$BinDir" -o $msi $wxs
 if ($LASTEXITCODE -ne 0) { throw "wix build failed ($LASTEXITCODE)" }

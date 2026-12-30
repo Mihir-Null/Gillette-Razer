@@ -1,13 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Gillette-Razer Background Daemon
+//! GilletteCtl Background Daemon (`gillettectl-daemon.exe`)
 //!
 //! Owns the USB HID handles (`1532:02A0` + `1532:0F43`) exclusively, runs the coupled
-//! thermal loop & auto-switcher, hosts the Windows system tray icon + context menu,
-//! serves loopback JSON-RPC IPC for GUI/CLI, registers global hotkeys (`Ctrl+Alt+1/2/3`),
-//! and executes the mandatory failsafe on exit.
+//! thermal loop & auto-switcher, monitors Win32 Suspend/Resume & AC/DC power events,
+//! hosts the Windows system tray icon + context menu, serves loopback JSON-RPC IPC for
+//! GUI/CLI, registers global hotkeys (`Ctrl+Alt+1/2/3`), and executes the mandatory
+//! failsafe on exit.
 
 use anyhow::Result;
-use core_engine::config::{AppMode, GilletteRazerConfig};
+use core_engine::config::{AppMode, GilletteCtlConfig};
 use core_engine::controller::BladeController;
 use core_engine::ipc::{DaemonStatus, IpcRequest, IpcResponse};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -25,6 +26,7 @@ use std::time::Duration;
 use tracing::{info, warn};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
+use win_platform::resume::spawn_power_event_listener;
 
 fn open_hardware() -> (Option<Blade18Device>, Option<CoolingPadDevice>) {
     #[cfg(windows)]
@@ -78,14 +80,14 @@ fn load_tray_icon(bytes: &[u8]) -> Result<Icon> {
 fn launch_gui() {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let gui = dir.join("gillette-gui.exe");
+            let gui = dir.join("gillettectl-gui.exe");
             if gui.exists() {
                 let _ = Command::new(gui).spawn();
                 return;
             }
         }
     }
-    let _ = Command::new("gillette-gui.exe").spawn();
+    let _ = Command::new("gillettectl-gui.exe").spawn();
 }
 
 #[cfg(windows)]
@@ -106,13 +108,22 @@ fn pump_win32_messages() {
 fn pump_win32_messages() {}
 
 fn format_tooltip(st: &DaemonStatus) -> String {
+    let gpu_str = if st.telemetry.gpu.sleeping_d3 {
+        "GPU D3 Sleep (0W)".to_string()
+    } else {
+        format!(
+            "GPU {:.0}°C ({:.0}W)",
+            st.telemetry.gpu.temp_c, st.telemetry.gpu.enforced_limit_w
+        )
+    };
+    let batt_str = if st.telemetry.battery.available && st.telemetry.battery.discharging {
+        format!(" · -{:.1}W", st.telemetry.battery.rate_w)
+    } else {
+        String::new()
+    };
     format!(
-        "Gillette-Razer · {}\nCPU {:.0}°C · GPU {:.0}°C ({:.0}W) · Pad {} RPM",
-        st.active_mode,
-        st.telemetry.cpu_temp_c,
-        st.telemetry.gpu.temp_c,
-        st.telemetry.gpu.enforced_limit_w,
-        st.pad_fan_rpm
+        "GilletteCtl · {}{}\nCPU {:.0}°C · {} · Pad {} RPM",
+        st.active_mode, batt_str, st.telemetry.cpu_temp_c, gpu_str, st.pad_fan_rpm
     )
 }
 
@@ -177,6 +188,12 @@ fn handle_request(
             *latest_status = ctrl.tick();
             IpcResponse::Status(Box::new(latest_status.clone()))
         }
+        IpcRequest::SetUmdBlock(enabled) => {
+            ctrl.config.mobile.enable_umd_block = enabled;
+            let _ = ctrl.config.save();
+            *latest_status = ctrl.tick();
+            IpcResponse::Status(Box::new(latest_status.clone()))
+        }
         IpcRequest::SetHardDisableDgpu(enabled) => {
             ctrl.config.mobile.hard_disable_dgpu = enabled;
             let _ = ctrl.config.save();
@@ -220,7 +237,7 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let cfg = GilletteRazerConfig::load_or_create()?;
+    let cfg = GilletteCtlConfig::load_or_create()?;
     let port = cfg.ipc_port;
     let poll_ms = cfg.poll_interval_ms.max(500);
     let initial_mode = cfg.active_mode;
@@ -232,12 +249,17 @@ fn main() -> Result<()> {
     let initial_status = controller.tick();
 
     let state = Arc::new(Mutex::new((controller, initial_status.clone())));
+    let power_events = spawn_power_event_listener();
 
-    // Preload per-mode 32x32 RGBA tray icons from uploaded icon pack
-    let icon_mobile = load_tray_icon(include_bytes!("../../../assets/icons/tray/tray-32-mobile.png")).ok();
-    let icon_work = load_tray_icon(include_bytes!("../../../assets/icons/tray/tray-32-work.png")).ok();
-    let icon_gaming = load_tray_icon(include_bytes!("../../../assets/icons/tray/tray-32-gaming.png")).ok();
-    let icon_default = load_tray_icon(include_bytes!("../../../assets/icons/tray/tray-32.png")).ok();
+    // Preload per-mode 32x32 RGBA tray icons from icon pack
+    let icon_mobile =
+        load_tray_icon(include_bytes!("../../../assets/icons/tray/tray-32-mobile.png")).ok();
+    let icon_work =
+        load_tray_icon(include_bytes!("../../../assets/icons/tray/tray-32-work.png")).ok();
+    let icon_gaming =
+        load_tray_icon(include_bytes!("../../../assets/icons/tray/tray-32-gaming.png")).ok();
+    let icon_default =
+        load_tray_icon(include_bytes!("../../../assets/icons/tray/tray-32.png")).ok();
 
     let mode_icon = |mode: AppMode| -> Option<Icon> {
         match mode {
@@ -250,7 +272,7 @@ fn main() -> Result<()> {
 
     // Build native Windows system tray menu & icon on main thread
     let menu = Menu::new();
-    let mi_open = MenuItem::new("Open Control Panel", true, None);
+    let mi_open = MenuItem::new("Open GilletteCtl", true, None);
     let mi_mobile = MenuItem::new("Mobile (Battery / Quiet)", true, None);
     let mi_work = MenuItem::new("Work (Balanced / 240 Hz)", true, None);
     let mi_gaming = MenuItem::new("Gaming (HyperBoost / 175 W)", true, None);
@@ -299,7 +321,9 @@ fn main() -> Result<()> {
         let _ = mgr.register(hk_mobile);
         let _ = mgr.register(hk_work);
         let _ = mgr.register(hk_gaming);
-        info!("Registered global hotkeys: Ctrl+Alt+1 (Mobile), Ctrl+Alt+2 (Work), Ctrl+Alt+3 (Gaming)");
+        info!(
+            "Registered global hotkeys: Ctrl+Alt+1 (Mobile), Ctrl+Alt+2 (Work), Ctrl+Alt+3 (Gaming)"
+        );
     }
 
     let running = Arc::new(AtomicBool::new(true));
@@ -310,7 +334,7 @@ fn main() -> Result<()> {
         let addr = format!("127.0.0.1:{}", port);
         match TcpListener::bind(&addr) {
             Ok(listener) => {
-                info!("Gillette-Razer IPC listening on {}", addr);
+                info!("GilletteCtl IPC listening on {}", addr);
                 for stream in listener.incoming().flatten() {
                     let mut reader = BufReader::new(&stream);
                     let mut line = String::new();
@@ -336,12 +360,31 @@ fn main() -> Result<()> {
         }
     });
 
-    // Background thermal / telemetry control loop thread (keeps tray UI completely responsive)
+    // Background thermal / telemetry / power-resume control loop thread
     let worker_state = Arc::clone(&state);
     let worker_running = Arc::clone(&running);
+    let worker_power = power_events.clone();
     std::thread::spawn(move || {
         while worker_running.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(poll_ms));
+            // Sleep in short slices so AC/DC or resume events react within ~250ms
+            let mut elapsed = 0u64;
+            while elapsed < poll_ms && worker_running.load(Ordering::SeqCst) {
+                if worker_power.take_resumed() {
+                    if let Ok(mut guard) = worker_state.lock() {
+                        let (ref mut ctrl, ref mut st) = *guard;
+                        ctrl.on_system_resume();
+                        *st = ctrl.tick();
+                    }
+                    elapsed = 0;
+                    continue;
+                }
+                if worker_power.take_power_source_changed() {
+                    break;
+                }
+                let step = (poll_ms - elapsed).min(250);
+                std::thread::sleep(Duration::from_millis(step));
+                elapsed += step;
+            }
             if !worker_running.load(Ordering::SeqCst) {
                 break;
             }
@@ -358,7 +401,7 @@ fn main() -> Result<()> {
     });
 
     info!(
-        "Gillette-Razer daemon active (poll={}ms, tray={}).",
+        "GilletteCtl daemon active (poll={}ms, tray={}).",
         poll_ms,
         tray.is_some()
     );
@@ -494,7 +537,7 @@ fn main() -> Result<()> {
         std::thread::sleep(Duration::from_millis(40));
     }
 
-    info!("Shutting down Gillette-Razer daemon — restoring Auto fans and stopping Cooling Pad...");
+    info!("Shutting down GilletteCtl daemon — restoring Auto fans and stopping Cooling Pad...");
     if let Ok(mut guard) = state.lock() {
         guard.0.failsafe_restore();
     }

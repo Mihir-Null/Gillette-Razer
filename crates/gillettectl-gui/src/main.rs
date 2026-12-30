@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Gillette-Razer Desktop GUI — modernized dark control panel inspired by
+//! GilletteCtl Desktop GUI — modernized dark control panel inspired by
 //! OpenBlade (WinUI 3), G-Helper, and Lenovo Legion Toolkit.
 
-use core_engine::config::{config_path, status_json_path, AppMode, GilletteRazerConfig};
+use core_engine::config::{config_path, status_json_path, AppMode, GilletteCtlConfig};
 use core_engine::ipc::{send_ipc, DaemonStatus, IpcRequest, IpcResponse};
 use eframe::egui::{self, Align, Color32, FontId, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2};
 use egui_plot::{Line, Plot, PlotPoints, Points};
@@ -45,12 +45,12 @@ enum CurveProfile {
     Gaming,
 }
 
-struct GilletteRazerApp {
+struct GilletteCtlApp {
     tab: Tab,
     curve_profile: CurveProfile,
     port: u16,
     status: Option<DaemonStatus>,
-    config: GilletteRazerConfig,
+    config: GilletteCtlConfig,
     daemon_online: bool,
     last_poll: Instant,
     cpu_history: VecDeque<[f64; 2]>,
@@ -68,9 +68,9 @@ struct GilletteRazerApp {
     brand_tex: Option<egui::TextureHandle>,
 }
 
-impl GilletteRazerApp {
+impl GilletteCtlApp {
     fn new() -> Self {
-        let config = GilletteRazerConfig::load_or_create().unwrap_or_default();
+        let config = GilletteCtlConfig::load_or_create().unwrap_or_default();
         let port = config.ipc_port;
         let kb_brightness_slider = config.work.keyboard_brightness;
         let logo_toggle = config.work.logo_on;
@@ -179,26 +179,26 @@ impl GilletteRazerApp {
         visuals.extreme_bg_color = Color32::from_rgb(10, 12, 15);
         visuals.override_text_color = Some(TEXT_PRIMARY);
         visuals.selection.bg_fill = ACCENT_DIM;
-        visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
 
         visuals.widgets.noninteractive.bg_fill = BG_CARD;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
         visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
 
         visuals.widgets.inactive.bg_fill = BG_CARD_ALT;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
         visuals.widgets.inactive.rounding = Rounding::same(6.0);
 
         visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 47, 58);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_HOVER);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_HOVER);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
         visuals.widgets.hovered.rounding = Rounding::same(6.0);
 
         visuals.widgets.active.bg_fill = ACCENT_DIM;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
         visuals.widgets.active.rounding = Rounding::same(6.0);
 
         style.visuals = visuals;
@@ -212,7 +212,7 @@ impl GilletteRazerApp {
 fn card_frame(fill: Color32, border: Color32) -> egui::Frame {
     egui::Frame::none()
         .fill(fill)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0_f32, border))
         .rounding(Rounding::same(10.0))
         .inner_margin(Margin::same(14.0))
 }
@@ -220,7 +220,7 @@ fn card_frame(fill: Color32, border: Color32) -> egui::Frame {
 fn pill_badge(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32) {
     egui::Frame::none()
         .fill(bg)
-        .stroke(Stroke::new(1.0, fg.gamma_multiply(0.35)))
+        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.35)))
         .rounding(Rounding::same(12.0))
         .inner_margin(Margin::symmetric(8.0, 3.0))
         .show(ui, |ui| {
@@ -277,7 +277,7 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         rect,
         Rounding::same(radius),
         bg,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
     );
     let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
     let center = egui::pos2(circle_x, rect.center().y);
@@ -359,7 +359,7 @@ fn led_strip_preview(ui: &mut egui::Ui, effect: PadRgbEffect, rgb: [u8; 3], brig
     ui.painter().rect_stroke(
         rect,
         Rounding::same(6.0),
-        Stroke::new(1.0, BORDER_SUBTLE),
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
     );
     let count = 18usize;
     let pad_x = 10.0;
@@ -406,7 +406,7 @@ fn led_strip_preview(ui: &mut egui::Ui, effect: PadRgbEffect, rgb: [u8; 3], brig
     }
 }
 
-impl eframe::App for GilletteRazerApp {
+impl eframe::App for GilletteCtlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
         self.ensure_brand_tex(ctx);
@@ -424,7 +424,7 @@ impl eframe::App for GilletteRazerApp {
             .frame(
                 egui::Frame::none()
                     .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(Margin::same(14.0)),
             )
             .show(ctx, |ui| {
@@ -441,7 +441,7 @@ impl eframe::App for GilletteRazerApp {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
-                            RichText::new("GILLETTE-RAZER")
+                            RichText::new("GILLETTECTL")
                                 .size(14.5)
                                 .strong()
                                 .color(TEXT_PRIMARY),
@@ -486,7 +486,7 @@ impl eframe::App for GilletteRazerApp {
                         RichText::new("Restore Auto Fans").color(ACCENT_AMBER).strong(),
                     )
                     .fill(Color32::from_rgb(42, 34, 18))
-                    .stroke(Stroke::new(1.0, ACCENT_AMBER.gamma_multiply(0.55)))
+                    .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.gamma_multiply(0.55)))
                     .rounding(Rounding::same(7.0))
                     .min_size(Vec2::new(ui.available_width(), 32.0));
                     if ui.add(failsafe_btn).clicked() {
@@ -556,7 +556,7 @@ impl eframe::App for GilletteRazerApp {
     }
 }
 
-impl GilletteRazerApp {
+impl GilletteCtlApp {
     fn render_overview(&mut self, ui: &mut egui::Ui) {
         let active_mode = self
             .status
@@ -613,7 +613,7 @@ impl GilletteRazerApp {
                     "Mobile",
                     "Battery & Quiet",
                     "60 Hz  |  Silent EC  |  Pad Off",
-                    "Stops dGPU wakers (keeps LeopardWM)",
+                    "Zero-wake D3 + UMD lock + EPP 80%",
                 ),
                 (
                     AppMode::Work,
@@ -653,7 +653,7 @@ impl GilletteRazerApp {
                     if selected {
                         let btn = egui::Button::new(RichText::new("Active Profile").color(ACCENT).strong())
                             .fill(Color32::from_rgb(16, 46, 22))
-                            .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.5)))
+                            .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.5)))
                             .rounding(Rounding::same(6.0))
                             .min_size(Vec2::new(ui.available_width(), 30.0));
                         ui.add(btn);
@@ -678,7 +678,7 @@ impl GilletteRazerApp {
         let Some(st) = self.status.clone() else {
             card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Waiting for gillette-daemon.exe").size(15.0).strong());
+                ui.label(RichText::new("Waiting for gillettectl-daemon.exe").size(15.0).strong());
                 ui.label(
                     RichText::new("Start the background daemon to stream live HID, fan, and NVML telemetry.")
                         .size(12.0)
@@ -717,40 +717,62 @@ impl GilletteRazerApp {
                 );
             });
 
-            // GPU Card
+            // GPU Card (zero-wake D3 aware)
             let gpu = &st.telemetry.gpu;
-            let gpu_col = temp_color(gpu.temp_c);
+            let gpu_col = if gpu.sleeping_d3 { ACCENT } else { temp_color(gpu.temp_c) };
             card_frame(BG_CARD, BORDER_SUBTLE).show(&mut cols[1], |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("GPU").size(11.0).strong().color(TEXT_MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        pill_badge(
-                            ui,
-                            &format!("P{}", gpu.pstate),
-                            ACCENT_CYAN,
-                            Color32::from_rgb(18, 36, 48),
-                        );
+                        if gpu.sleeping_d3 {
+                            pill_badge(ui, "D3 SLEEP", ACCENT, Color32::from_rgb(16, 46, 22));
+                        } else {
+                            pill_badge(
+                                ui,
+                                &format!("P{}", gpu.pstate),
+                                ACCENT_CYAN,
+                                Color32::from_rgb(18, 36, 48),
+                            );
+                        }
                     });
                 });
-                ui.label(
-                    RichText::new(format!("{:.1} °C", gpu.temp_c))
-                        .size(26.0)
-                        .strong()
-                        .color(gpu_col),
-                );
-                metric_bar(ui, (gpu.temp_c - 30.0) / 60.0, gpu_col, 6.0);
-                ui.add_space(6.0);
-                kv_row(
-                    ui,
-                    "Power / Limit",
-                    &format!("{:.0} W / {:.0} W", gpu.power_w, gpu.enforced_limit_w),
-                );
-                kv_row(
-                    ui,
-                    "VRAM",
-                    &format!("{} / {} MiB", gpu.vram_used_mib, gpu.vram_total_mib),
-                );
+                if gpu.sleeping_d3 {
+                    ui.label(RichText::new("0 W (RTD3)").size(24.0).strong().color(ACCENT));
+                    metric_bar(ui, 0.0, ACCENT, 6.0);
+                    ui.add_space(6.0);
+                    kv_row(ui, "PnP State", "D3 (Asleep)");
+                    kv_row(
+                        ui,
+                        "UMD Lock",
+                        if st.umd_block_active {
+                            "Active"
+                        } else if st.umd_block_helper_connected {
+                            "Standby"
+                        } else {
+                            "Helper Off"
+                        },
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("{:.1} °C", gpu.temp_c))
+                            .size(26.0)
+                            .strong()
+                            .color(gpu_col),
+                    );
+                    metric_bar(ui, (gpu.temp_c - 30.0) / 60.0, gpu_col, 6.0);
+                    ui.add_space(6.0);
+                    kv_row(
+                        ui,
+                        "Power / Limit",
+                        &format!("{:.0} W / {:.0} W", gpu.power_w, gpu.enforced_limit_w),
+                    );
+                    kv_row(
+                        ui,
+                        "VRAM",
+                        &format!("{} / {} MiB", gpu.vram_used_mib, gpu.vram_total_mib),
+                    );
+                }
                 if gpu.throttle.sw_thermal_slowdown || gpu.throttle.sw_power_cap {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
@@ -792,15 +814,30 @@ impl GilletteRazerApp {
                 );
                 metric_bar(ui, st.pad_fan_rpm as f32 / 3200.0, ACCENT_CYAN, 6.0);
                 ui.add_space(6.0);
-                kv_row(
-                    ui,
-                    "Battery",
-                    &format!(
+                let batt = &st.telemetry.battery;
+                let batt_summary = if batt.available && batt.discharging {
+                    let est = batt
+                        .est_runtime_mins
+                        .map(|m| format!(" · ~{}h{}m", m / 60, m % 60))
+                        .unwrap_or_default();
+                    format!("{}% · -{:.1}W{}", st.telemetry.battery_pct, batt.rate_w, est)
+                } else if batt.available && batt.charging {
+                    format!("{}% · +{:.1}W", st.telemetry.battery_pct, batt.rate_w.abs())
+                } else {
+                    format!(
                         "{}% ({})",
                         st.telemetry.battery_pct,
                         if st.telemetry.ac_online { "AC" } else { "DC" }
-                    ),
-                );
+                    )
+                };
+                kv_row(ui, "Battery", &batt_summary);
+                if batt.available && batt.health_pct > 0.0 {
+                    kv_row(
+                        ui,
+                        "Health / Cycles",
+                        &format!("{:.0}% · {} cyc", batt.health_pct, batt.cycle_count),
+                    );
+                }
                 kv_row(
                     ui,
                     "Battery Care",
@@ -848,8 +885,8 @@ impl GilletteRazerApp {
                 .show(ui, |plot_ui| {
                     let cpu_pts: PlotPoints = self.cpu_history.iter().copied().collect();
                     let gpu_pts: PlotPoints = self.gpu_history.iter().copied().collect();
-                    plot_ui.line(Line::new(cpu_pts).color(ACCENT_CYAN).width(2.0).name("CPU °C"));
-                    plot_ui.line(Line::new(gpu_pts).color(ACCENT_AMBER).width(2.0).name("GPU °C"));
+                    plot_ui.line(Line::new(cpu_pts).color(ACCENT_CYAN).width(2.0_f32).name("CPU °C"));
+                    plot_ui.line(Line::new(gpu_pts).color(ACCENT_AMBER).width(2.0_f32).name("GPU °C"));
                 });
         });
 
@@ -865,6 +902,36 @@ impl GilletteRazerApp {
                         ui.label(RichText::new(format!("{}: {}", c.name, c.advice)).size(12.0).color(TEXT_PRIMARY));
                     });
                 }
+            });
+        }
+
+        // Battery dGPU Wake Suspects (binomial-tail attribution)
+        if !st.wake_suspects.is_empty() {
+            ui.add_space(12.0);
+            card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_title(
+                    ui,
+                    "Battery dGPU Wake Suspects",
+                    "Processes repeatedly present during D3 -> D0 wakes on battery",
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for s_item in &st.wake_suspects {
+                        pill_badge(
+                            ui,
+                            &format!(
+                                "{} ({}/{} · {:.0}%)",
+                                s_item.process_name,
+                                s_item.wakes_seen,
+                                s_item.total_wakes,
+                                s_item.confidence * 100.0
+                            ),
+                            ACCENT_AMBER,
+                            Color32::from_rgb(46, 34, 16),
+                        );
+                    }
+                });
             });
         }
 
@@ -901,7 +968,7 @@ impl GilletteRazerApp {
                     for p in procs.iter().take(limit) {
                         let lower = p.to_ascii_lowercase();
                         let is_blocked = blocklist_lower.contains(&lower);
-                        let is_self = lower == "gillette-gui.exe";
+                        let is_self = lower == "gillettectl-gui.exe";
                         let (fg, bg) = if is_blocked {
                             (ACCENT_AMBER, Color32::from_rgb(46, 34, 16))
                         } else if is_self {
@@ -948,8 +1015,8 @@ impl GilletteRazerApp {
                 .show(ui, |plot_ui| {
                     let cpu_pts: PlotPoints = self.cpu_history.iter().copied().collect();
                     let gpu_pts: PlotPoints = self.gpu_history.iter().copied().collect();
-                    plot_ui.line(Line::new(cpu_pts).color(ACCENT_CYAN).width(2.0).name("CPU °C"));
-                    plot_ui.line(Line::new(gpu_pts).color(ACCENT_AMBER).width(2.0).name("GPU °C"));
+                    plot_ui.line(Line::new(cpu_pts).color(ACCENT_CYAN).width(2.0_f32).name("CPU °C"));
+                    plot_ui.line(Line::new(gpu_pts).color(ACCENT_AMBER).width(2.0_f32).name("GPU °C"));
                 });
         });
 
@@ -1020,12 +1087,12 @@ impl GilletteRazerApp {
                         .iter()
                         .map(|(t, r)| [*t as f64, *r as f64])
                         .collect();
-                    plot_ui.line(Line::new(pad_pts).color(ACCENT_CYAN).width(2.0).name("Cooling Pad RPM"));
-                    plot_ui.line(Line::new(blade_pts).color(ACCENT).width(2.0).name("Blade Internal RPM"));
+                    plot_ui.line(Line::new(pad_pts).color(ACCENT_CYAN).width(2.0_f32).name("Cooling Pad RPM"));
+                    plot_ui.line(Line::new(blade_pts).color(ACCENT).width(2.0_f32).name("Blade Internal RPM"));
                     plot_ui.points(
                         Points::new(vec![[cur_temp, 0.0]])
                             .color(ACCENT_RED)
-                            .radius(5.0)
+                            .radius(5.0_f32)
                             .name("Current Temp"),
                     );
                 });
@@ -1108,22 +1175,75 @@ impl GilletteRazerApp {
 
         ui.add_space(12.0);
 
-        // Mobile dGPU Policy Card
+        // Mobile Efficiency & Zero-Wake dGPU Policy Card
         card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_title(
-                ui,
-                "Mobile Mode dGPU Policy (Option C)",
-                "Stops listed dGPU-waking apps on Mobile and relaunches them on Work/Gaming",
-            );
+            let helper_ok = self.status.as_ref().is_some_and(|s| s.umd_block_helper_connected);
+            let ext_nv = self.status.as_ref().is_some_and(|s| s.external_display_on_nvidia);
+            ui.horizontal(|ui| {
+                section_title(
+                    ui,
+                    "Mobile Mode Power & Zero-Wake dGPU Policy",
+                    "Native powrprof EPP/EPP2, UMD DLL exclusive lock, and soft waker closer",
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ext_nv {
+                        pill_badge(ui, "EXT DISPLAY ON 4090", ACCENT_CYAN, Color32::from_rgb(18, 36, 48));
+                    }
+                    pill_badge(
+                        ui,
+                        if helper_ok { "HELPER CONNECTED" } else { "HELPER NOT INSTALLED" },
+                        if helper_ok { ACCENT } else { TEXT_DIM },
+                        if helper_ok { Color32::from_rgb(16, 46, 22) } else { BG_CARD_ALT },
+                    );
+                });
+            });
             ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut self.config.mobile.enable_umd_block).changed() {
+                    self.send(IpcRequest::SetUmdBlock(self.config.mobile.enable_umd_block));
+                }
+                ui.label(
+                    RichText::new("Zero-Wake UMD DLL Lock on battery (opt-in SYSTEM helper; auto-releases on AC or external NVIDIA monitor)")
+                        .size(12.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut self.config.mobile.force_energy_saver_on_dc).changed() {
+                    self.send(IpcRequest::UpdateConfig(Box::new(self.config.clone())));
+                }
+                ui.label(RichText::new("Force Windows Energy Saver on DC (100% threshold)").size(12.0));
+            });
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut self.config.mobile.wifi_max_power_saving_on_dc).changed() {
+                    self.send(IpcRequest::UpdateConfig(Box::new(self.config.clone())));
+                }
+                ui.label(RichText::new("Wi-Fi Maximum Power Saving on DC").size(12.0));
+            });
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut self.config.mobile.skip_ec_fan_poll_in_mobile).changed() {
+                    self.send(IpcRequest::UpdateConfig(Box::new(self.config.clone())));
+                }
+                ui.label(RichText::new("Skip Blade 18 EC fan HID polling in Mobile mode").size(12.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("DC EPP / EPP2 (P+E cores):").size(12.0).color(TEXT_MUTED));
+                if ui
+                    .add(egui::Slider::new(&mut self.config.mobile.dc_epp_percent, 0..=100).suffix("%"))
+                    .drag_stopped()
+                {
+                    self.send(IpcRequest::UpdateConfig(Box::new(self.config.clone())));
+                }
+            });
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if toggle_switch(ui, &mut self.config.mobile.hard_disable_dgpu).changed() {
                     self.send(IpcRequest::SetHardDisableDgpu(self.config.mobile.hard_disable_dgpu));
                 }
                 ui.label(
-                    RichText::new("Strict Hard-Off: disable RTX 4090 PCIe device in Mobile (requires Admin)")
-                        .size(12.5),
+                    RichText::new("Legacy Hard-Off (deprecated): disable PCIe node via pnputil — can increase idle draw by 15-25 W")
+                        .size(11.5)
+                        .color(ACCENT_AMBER),
                 );
             });
             ui.add_space(8.0);
@@ -1133,7 +1253,7 @@ impl GilletteRazerApp {
                 for (idx, p) in self.config.mobile.soft_dgpu_blocklist.iter().enumerate() {
                     egui::Frame::none()
                         .fill(BG_CARD_ALT)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .rounding(Rounding::same(12.0))
                         .inner_margin(Margin::symmetric(8.0, 3.0))
                         .show(ui, |ui| {
@@ -1169,7 +1289,7 @@ impl GilletteRazerApp {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Tip: Set gillette-gui.exe to Power Saving (Intel UHD) in Windows Graphics Settings so it doesn't wake the 4090.")
+                RichText::new("Tip: Set gillettectl-gui.exe to Power Saving (Intel UHD) in Windows Graphics Settings so it doesn't wake the 4090.")
                     .size(11.0)
                     .color(TEXT_DIM),
             );
@@ -1229,7 +1349,7 @@ impl GilletteRazerApp {
                     let c = Color32::from_rgb(preset.color[0], preset.color[1], preset.color[2]);
                     let btn = egui::Button::new(RichText::new(&preset.name).size(11.5))
                         .fill(BG_CARD_ALT)
-                        .stroke(Stroke::new(1.5, c.gamma_multiply(0.75)))
+                        .stroke(Stroke::new(1.5_f32, c.gamma_multiply(0.75)))
                         .rounding(Rounding::same(12.0));
                     if ui.add(btn).clicked() {
                         self.config.lighting.keyboard_color = preset.color;
@@ -1347,7 +1467,7 @@ impl GilletteRazerApp {
                 for (i, g) in self.config.auto_switch.game_processes.iter().enumerate() {
                     egui::Frame::none()
                         .fill(BG_CARD_ALT)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .rounding(Rounding::same(12.0))
                         .inner_margin(Margin::symmetric(8.0, 3.0))
                         .show(ui, |ui| {
@@ -1417,7 +1537,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1080.0, 740.0])
         .with_min_inner_size([860.0, 560.0])
-        .with_title("Gillette-Razer — Blade 18 & Cooling Pad");
+        .with_title("GilletteCtl — Blade 18 & Cooling Pad");
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -1426,8 +1546,8 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Gillette-Razer",
+        "GilletteCtl",
         opts,
-        Box::new(|_cc| Ok(Box::new(GilletteRazerApp::new()))),
+        Box::new(|_cc| Ok(Box::new(GilletteCtlApp::new()))),
     )
 }
