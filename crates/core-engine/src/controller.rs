@@ -314,7 +314,11 @@ impl BladeController {
 
     /// Main periodic control tick (runs every `poll_interval_ms`).
     pub fn tick(&mut self) -> DaemonStatus {
-        let tel = self.telemetry.poll();
+        // Use RTD3-quiet NVML backoff in Mobile mode when no external NVIDIA display is attached
+        // so GilletteCtl never resets the NVIDIA idle timer or pulls the RTX 4090 into P4.
+        let rtd3_quiet_nvml =
+            self.config.active_mode == AppMode::Mobile && !self.external_display_on_nvidia;
+        let tel = self.telemetry.poll_with_options(rtd3_quiet_nvml);
         let procs = self.telemetry.cached_process_names().to_vec();
         let mut conflicts = detect_conflicts(&procs);
 

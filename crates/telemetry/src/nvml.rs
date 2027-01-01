@@ -245,8 +245,21 @@ impl NvmlMonitor {
         }
     }
 
-    /// Zero-wake poll: if `gpu_awake` is false, immediately returns a D3 sleep snapshot
-    /// without invoking a single NVML function.
+    /// Explicitly unloads/shuts down `nvml.dll` so zero driver handles linger during RTD3 D3
+    /// sleep or Mobile-mode backoff windows.
+    pub fn shutdown(&self) {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(old) = guard.take() {
+            if old.initialized {
+                unsafe {
+                    (old.shutdown_fn)();
+                }
+            }
+        }
+    }
+
+    /// Zero-wake poll: if `gpu_awake` is false, immediately shuts down any cached NVML handle
+    /// and returns a D3 sleep snapshot without invoking NVML queries.
     pub fn poll_if_awake(
         &self,
         gpu_awake: bool,
@@ -254,6 +267,7 @@ impl NvmlMonitor {
         proc_name_lookup: &dyn Fn(u32) -> Option<String>,
     ) -> GpuTelemetry {
         if !gpu_awake {
+            self.shutdown();
             let name = self.cached_name.lock().unwrap().clone();
             return GpuTelemetry {
                 available: false,

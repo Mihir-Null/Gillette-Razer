@@ -133,6 +133,10 @@ mod win_impl {
         design_mwh: u32,
         full_charge_mwh: u32,
         cycle_count: u32,
+        /// Baseline sample used to detect EC misreporting discharge as `BATTERY_CHARGING`
+        /// during weak USB-C PD handshakes on Razer Blade 18.
+        slope_anchor: Option<(std::time::Instant, u32)>,
+        ec_sign_inverted: bool,
     }
 
     unsafe impl Send for BatteryReader {}
@@ -145,6 +149,8 @@ mod win_impl {
                 design_mwh: 0,
                 full_charge_mwh: 0,
                 cycle_count: 0,
+                slope_anchor: None,
+                ec_sign_inverted: false,
             };
             let _ = r.reopen();
             r
@@ -292,18 +298,51 @@ mod win_impl {
                 }
             }
 
-            if let Some(t) = self.read_status() {
+            if let Some(mut t) = self.read_status() {
+                self.apply_slope_sanity(&mut t);
                 return t;
             }
 
             // Battery tag likely invalidated after sleep/resume — reopen once and retry.
             if self.reopen() {
-                if let Some(t) = self.read_status() {
+                if let Some(mut t) = self.read_status() {
+                    self.apply_slope_sanity(&mut t);
                     return t;
                 }
             }
 
             BatteryTelemetry::default()
+        }
+
+        fn apply_slope_sanity(&mut self, t: &mut BatteryTelemetry) {
+            let cur_mwh = (t.remaining_wh * 1000.0).round().max(0.0) as u32;
+            let now = std::time::Instant::now();
+            match self.slope_anchor {
+                None => {
+                    self.slope_anchor = Some((now, cur_mwh));
+                    self.ec_sign_inverted = false;
+                }
+                Some((ts, anchor_mwh)) => {
+                    let secs = now.duration_since(ts).as_secs_f32();
+                    if secs >= 12.0 {
+                        let delta_mwh = cur_mwh as i64 - anchor_mwh as i64;
+                        let net_w = (delta_mwh as f32 / 1000.0) * (3600.0 / secs);
+                        // If EC claims charging yet battery lost > 5 W net, the Blade EC
+                        // is misreporting unsigned discharge magnitude during weak USB-C PD.
+                        self.ec_sign_inverted = t.charging && net_w < -5.0;
+                        self.slope_anchor = Some((now, cur_mwh));
+                    }
+                }
+            }
+            if self.ec_sign_inverted && t.charging {
+                t.charging = false;
+                t.discharging = true;
+                t.rate_w = t.rate_w.abs();
+                if t.rate_w >= 1.5 && t.remaining_wh > 0.0 {
+                    t.est_runtime_mins =
+                        Some(((t.remaining_wh / t.rate_w) * 60.0).round().clamp(1.0, 2400.0) as u32);
+                }
+            }
         }
 
         fn read_status(&self) -> Option<BatteryTelemetry> {
