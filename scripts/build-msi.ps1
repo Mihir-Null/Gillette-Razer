@@ -6,7 +6,7 @@
   If -SkipCargoBuild is omitted, builds release binaries first (using MSVC vcvars64.bat if present).
 #>
 param(
-    [string]$Version = "0.2.2",
+    [string]$Version = "0.2.3",
     [string]$TargetDir = "",
     [switch]$SkipCargoBuild
 )

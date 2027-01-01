@@ -137,6 +137,7 @@ mod win_impl {
         /// during weak USB-C PD handshakes on Razer Blade 18.
         slope_anchor: Option<(std::time::Instant, u32)>,
         ec_sign_inverted: bool,
+        last_measured_net_w: Option<f32>,
     }
 
     unsafe impl Send for BatteryReader {}
@@ -151,6 +152,7 @@ mod win_impl {
                 cycle_count: 0,
                 slope_anchor: None,
                 ec_sign_inverted: false,
+                last_measured_net_w: None,
             };
             let _ = r.reopen();
             r
@@ -315,26 +317,37 @@ mod win_impl {
         }
 
         fn apply_slope_sanity(&mut self, t: &mut BatteryTelemetry) {
+            t.raw_rate_w = t.rate_w;
+            t.raw_charging = t.charging;
+            t.raw_discharging = t.discharging;
+
             let cur_mwh = (t.remaining_wh * 1000.0).round().max(0.0) as u32;
             let now = std::time::Instant::now();
             match self.slope_anchor {
                 None => {
                     self.slope_anchor = Some((now, cur_mwh));
                     self.ec_sign_inverted = false;
+                    self.last_measured_net_w = None;
                 }
                 Some((ts, anchor_mwh)) => {
                     let secs = now.duration_since(ts).as_secs_f32();
                     if secs >= 12.0 {
                         let delta_mwh = cur_mwh as i64 - anchor_mwh as i64;
                         let net_w = (delta_mwh as f32 / 1000.0) * (3600.0 / secs);
-                        // If EC claims charging yet battery lost > 5 W net, the Blade EC
-                        // is misreporting unsigned discharge magnitude during weak USB-C PD.
-                        self.ec_sign_inverted = t.charging && net_w < -5.0;
+                        // Filter out implausible spikes > 250 W from sleep/resume jumps
+                        if net_w.abs() <= MAX_PLAUSIBLE_WATTS {
+                            self.last_measured_net_w = Some(net_w);
+                            // If EC claims charging yet battery lost > 5 W net, the Blade EC
+                            // is misreporting unsigned discharge magnitude during weak USB-C PD.
+                            self.ec_sign_inverted = t.charging && net_w < -5.0;
+                        }
                         self.slope_anchor = Some((now, cur_mwh));
                     }
                 }
             }
-            if self.ec_sign_inverted && t.charging {
+            t.measured_net_w = self.last_measured_net_w;
+            t.ec_sign_inverted = self.ec_sign_inverted && t.raw_charging;
+            if t.ec_sign_inverted {
                 t.charging = false;
                 t.discharging = true;
                 t.rate_w = t.rate_w.abs();
@@ -392,6 +405,11 @@ mod win_impl {
                     rate_w,
                     discharging,
                     charging,
+                    raw_rate_w: rate_w,
+                    raw_charging: charging,
+                    raw_discharging: discharging,
+                    ec_sign_inverted: false,
+                    measured_net_w: None,
                     voltage_v: status.voltage as f32 / 1000.0,
                     remaining_wh: status.capacity as f32 / 1000.0,
                     full_charge_wh: self.full_charge_mwh as f32 / 1000.0,

@@ -1247,10 +1247,30 @@ impl GilletteCtlApp {
         // Battery Care Card
         card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let topup_active = self.config.battery_care.one_time_full_charge
+                || self.status.as_ref().is_some_and(|s| s.one_time_full_charge);
+            let mut send_bc = false;
             ui.horizontal(|ui| {
-                section_title(ui, "Battery Health Optimizer", "EC hardware charge cap (50–80%)");
+                section_title(
+                    ui,
+                    "Battery Health Optimizer",
+                    "Razer EC firmware cap is 50–80%; toggle off or click 100% to charge fully",
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    toggle_switch(ui, &mut self.config.battery_care.enabled);
+                    if toggle_switch(ui, &mut self.config.battery_care.enabled).changed() {
+                        if !self.config.battery_care.enabled {
+                            self.config.battery_care.one_time_full_charge = false;
+                        }
+                        send_bc = true;
+                    }
+                    let (badge, fg, bg) = if topup_active {
+                        ("ONE-TIME TOP-UP → 100%", ACCENT_CYAN, Color32::from_rgb(18, 36, 48))
+                    } else if self.config.battery_care.enabled {
+                        ("CAP ENABLED", ACCENT, Color32::from_rgb(16, 46, 22))
+                    } else {
+                        ("CAP OFF (100%)", TEXT_MUTED, BG_CARD_ALT)
+                    };
+                    pill_badge(ui, badge, fg, bg);
                 });
             });
             ui.add_space(6.0);
@@ -1258,32 +1278,172 @@ impl GilletteCtlApp {
             kv_row(ui, "Current Charge", &format!("{} %", cur_pct));
             metric_bar(ui, cur_pct as f32 / 100.0, ACCENT, 8.0);
             ui.add_space(6.0);
-            ui.add(
-                egui::Slider::new(&mut self.config.battery_care.limit_percent, 50..=80)
-                    .step_by(5.0)
-                    .text("Charge Limit %"),
-            );
+            ui.add_enabled_ui(self.config.battery_care.enabled, |ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.config.battery_care.limit_percent, 50..=80)
+                        .step_by(5.0)
+                        .text("EC Hardware Cap % (max 80%)"),
+                );
+            });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if primary_button(ui, "Apply Limit", Vec2::new(120.0, 30.0)).clicked() {
-                    self.send(IpcRequest::SetBatteryCare {
-                        enabled: self.config.battery_care.enabled,
-                        limit_percent: self.config.battery_care.limit_percent,
-                        one_time_full: false,
-                    });
+                if primary_button(ui, "Apply Limit", Vec2::new(112.0, 30.0)).clicked() {
+                    self.config.battery_care.enabled = true;
+                    self.config.battery_care.one_time_full_charge = false;
+                    send_bc = true;
                 }
                 if ui.button("One-Time 100% Top-Up").clicked() {
+                    self.config.battery_care.enabled = true;
                     self.config.battery_care.one_time_full_charge = true;
-                    self.send(IpcRequest::SetBatteryCare {
-                        enabled: self.config.battery_care.enabled,
-                        limit_percent: self.config.battery_care.limit_percent,
-                        one_time_full: true,
-                    });
+                    send_bc = true;
+                }
+                if ui.button("100% (Cap Off)").clicked() {
+                    self.config.battery_care.enabled = false;
+                    self.config.battery_care.one_time_full_charge = false;
+                    send_bc = true;
                 }
             });
+            if send_bc {
+                self.send(IpcRequest::SetBatteryCare {
+                    enabled: self.config.battery_care.enabled,
+                    limit_percent: self.config.battery_care.limit_percent,
+                    one_time_full: self.config.battery_care.one_time_full_charge,
+                });
+            }
         });
 
         ui.add_space(12.0);
+
+        // Live Power Delivery & Battery Diagnostics Card
+        if let Some(st) = &self.status {
+            let b = &st.telemetry.battery;
+            let g = &st.telemetry.gpu;
+            let pd_low = st.telemetry.ac_online
+                && g.available
+                && !g.sleeping_d3
+                && g.enforced_limit_w > 0.0
+                && g.enforced_limit_w < 100.0;
+            let (src_lbl, src_fg, src_bg) = if !st.telemetry.ac_online {
+                ("BATTERY (DC)", TEXT_MUTED, BG_CARD_ALT)
+            } else if b.ec_sign_inverted || (b.measured_net_w.is_some_and(|w| w < -5.0)) {
+                ("WEAK PD — NET DRAIN ON AC!", ACCENT_RED, Color32::from_rgb(56, 20, 20))
+            } else if pd_low {
+                ("USB-C PD (<100 W GPU CAP)", ACCENT_AMBER, Color32::from_rgb(46, 34, 16))
+            } else {
+                ("AC (BARREL / HIGH-WATT)", ACCENT, Color32::from_rgb(16, 46, 22))
+            };
+
+            card_frame(
+                BG_CARD,
+                if b.ec_sign_inverted { ACCENT_RED } else { BORDER_SUBTLE },
+            )
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    section_title(
+                        ui,
+                        "Live Power Delivery & Diagnostics",
+                        "Compares Windows/EC reported state against actual measured Wh/h slope",
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        pill_badge(ui, src_lbl, src_fg, src_bg);
+                    });
+                });
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    cols[0].label(RichText::new("Power & Battery (ACPI IOCTL)").size(12.0).strong().color(ACCENT_CYAN));
+                    cols[0].add_space(3.0);
+                    kv_row(&mut cols[0], "Windows AC Online", if st.telemetry.ac_online { "Yes" } else { "No" });
+                    let raw_state = if b.raw_charging {
+                        format!("Charging ({:+.1} W)", b.raw_rate_w.abs())
+                    } else if b.raw_discharging {
+                        format!("Discharging (-{:.1} W)", b.raw_rate_w.abs())
+                    } else if b.available {
+                        "Idle / Hold (0.0 W)".to_string()
+                    } else {
+                        "Unavailable".to_string()
+                    };
+                    let ec_str = if b.ec_sign_inverted {
+                        format!("{} [INVERTED!]", raw_state)
+                    } else {
+                        raw_state
+                    };
+                    kv_row(&mut cols[0], "EC Reported", &ec_str);
+                    let net_str = match b.measured_net_w {
+                        Some(w) if w > 0.5 => format!("+{:.1} W (gaining Wh)", w),
+                        Some(w) if w < -0.5 => format!("{:.1} W (losing Wh)", w),
+                        Some(w) => format!("{:+.1} W (steady)", w),
+                        None => "Sampling (~12 s)...".to_string(),
+                    };
+                    kv_row(&mut cols[0], "Measured Net Slope", &net_str);
+                    if b.available {
+                        kv_row(&mut cols[0], "Pack Voltage", &format!("{:.3} V", b.voltage_v));
+                        kv_row(
+                            &mut cols[0],
+                            "Energy (Rem / Full)",
+                            &format!("{:.1} / {:.1} Wh (design {:.1})", b.remaining_wh, b.full_charge_wh, b.design_wh),
+                        );
+                        kv_row(
+                            &mut cols[0],
+                            "Health / Cycles",
+                            &format!("{:.1}% · {} cycles", b.health_pct, b.cycle_count),
+                        );
+                        if let Some(m) = b.est_runtime_mins {
+                            kv_row(&mut cols[0], "Est. Runtime", &format!("{}h {:02}m", m / 60, m % 60));
+                        }
+                    }
+
+                    cols[1].label(RichText::new("dGPU Power & RTD3 State").size(12.0).strong().color(ACCENT));
+                    cols[1].add_space(3.0);
+                    kv_row(&mut cols[1], "PnP Power State", if g.power_state.is_empty() { "Unknown" } else { &g.power_state });
+                    let gpu_cap_str = if g.sleeping_d3 {
+                        "0 W (D3 Sleep)".to_string()
+                    } else if g.enforced_limit_w > 0.0 {
+                        format!("{:.0} W", g.enforced_limit_w)
+                    } else {
+                        "— (quiet backoff)".to_string()
+                    };
+                    kv_row(&mut cols[1], "Enforced GPU Cap", &gpu_cap_str);
+                    let gpu_draw_str = if g.sleeping_d3 {
+                        "0 W (zero-wake)".to_string()
+                    } else {
+                        format!("{:.1} W (P{})", g.power_w, g.pstate)
+                    };
+                    kv_row(&mut cols[1], "Live GPU Draw", &gpu_draw_str);
+                    kv_row(
+                        &mut cols[1],
+                        "Ext Display on 4090",
+                        if st.external_display_on_nvidia { "Yes (unlocks UMD)" } else { "No" },
+                    );
+                    let umd_str = if st.umd_block_active {
+                        "Holding DLL Locks"
+                    } else if st.umd_block_wanted {
+                        "Armed (waiting 5s D3)"
+                    } else if st.umd_block_helper_connected {
+                        "Standby (Helper OK)"
+                    } else {
+                        "Helper Not Installed"
+                    };
+                    kv_row(&mut cols[1], "UMD Lock Guard", umd_str);
+                    kv_row(
+                        &mut cols[1],
+                        "Battery Wakes Logged",
+                        &format!("{}", st.recent_wakes.len()),
+                    );
+                });
+                if b.ec_sign_inverted {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "⚠ Weak USB-C PD detected: Blade 18 EC reported Charging while remaining Wh dropped. Note: 2023 Blade 18 supports max 100 W (20 V × 5 A) SPR PD — try another PD port or the 330 W barrel charger."
+                        )
+                        .size(11.5)
+                        .color(ACCENT_RED),
+                    );
+                }
+            });
+            ui.add_space(12.0);
+        }
 
         // Mobile Efficiency & Zero-Wake dGPU Policy Card
         card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {

@@ -42,6 +42,21 @@ pub struct BatteryTelemetry {
     pub rate_w: f32,
     pub discharging: bool,
     pub charging: bool,
+    /// Raw values reported by Windows/EC before slope-sanity correction.
+    #[serde(default)]
+    pub raw_rate_w: f32,
+    #[serde(default)]
+    pub raw_charging: bool,
+    #[serde(default)]
+    pub raw_discharging: bool,
+    /// True when the slope sanity guard detected EC claiming `BATTERY_CHARGING`
+    /// while `remaining_wh` actually dropped (weak USB-C PD handshake).
+    #[serde(default)]
+    pub ec_sign_inverted: bool,
+    /// Actual measured net battery energy delta over the last 12 s window in W
+    /// (positive = gaining Wh, negative = losing Wh).
+    #[serde(default)]
+    pub measured_net_w: Option<f32>,
     pub voltage_v: f32,
     pub remaining_wh: f32,
     pub full_charge_wh: f32,
